@@ -1,8 +1,15 @@
 let _grafo=null;
+const norm=s=>String(s??'').normalize('NFD').replace(/\p{M}/gu,'').toLowerCase();
+const comparar=new Intl.Collator('pt',{numeric:true,sensitivity:'base'}).compare;
+const CAMPOS={
+  maquinas:['setor_nome','nome','referencia','anydesk_id','hostname','ip','obs','impressora_nome'],
+  impressoras:['setor_nome','nome','modelo','ip','referencia','obs']
+};
 function app(){return{
-  pronto:false,configurado:false,autenticado:false,lg:{usuario:'',senha:''},erroLogin:'',
+  pronto:false,configurado:false,autenticado:false,lg:{usuario:'',senha:'',codigo:''},erroLogin:'',
   setores:[],maquinas:[],impressoras:[],aba:'maquinas',noSel:null,im:null,erroIm:'',setorSel:null,busca:'',
-  mq:null,erroMq:'',st:null,stNome:'',erroSt:'',bk:null,bkDir:'',erroBk:'',msg:'',
+  mq:null,erroMq:'',st:null,stNome:'',erroSt:'',bk:null,bkDir:'',bkSel:'',erroBk:'',pw:null,erroPw:'',msg:'',
+  rede:{},ord:{maquinas:{k:'nome',d:1},impressoras:{k:'nome',d:1}},
 
   async api(m,u,b){
     const r=await fetch('/api/'+u,{method:m,headers:{'Content-Type':'application/json'},body:b?JSON.stringify(b):undefined});
@@ -13,34 +20,47 @@ function app(){return{
   },
   async iniciar(){
     ['aba','setorSel'].forEach(k=>this.$watch(k,()=>this.$nextTick(()=>this.montarGrafo())));
+    this.$watch('busca',()=>{if(this.aba==='mapa'){this.noSel=null;_grafo?.select(null);this.destacarMapa()}});
+    setInterval(()=>this.verRede(),60e3);document.addEventListener('visibilitychange',()=>this.verRede());
     const e=await this.api('GET','estado');this.configurado=e.configurado;this.autenticado=e.autenticado;this.pronto=true;if(e.autenticado)this.carregar()
   },
-  async carregar(){[this.setores,this.maquinas,this.impressoras]=await Promise.all([this.api('GET','setores'),this.api('GET','maquinas'),this.api('GET','impressoras')]);this.$nextTick(()=>this.montarGrafo())},
+  async carregar(){[this.setores,this.maquinas,this.impressoras]=await Promise.all([this.api('GET','setores'),this.api('GET','maquinas'),this.api('GET','impressoras')]);this.$nextTick(()=>this.montarGrafo());this.verRede()},
   async entrar(){
     this.erroLogin='';
-    try{await this.api('POST',this.configurado?'login':'setup',this.lg);this.lg.senha='';this.autenticado=true;this.configurado=true;await this.carregar()}
+    try{await this.api('POST',this.configurado?'login':'setup',this.lg);this.lg.senha=this.lg.codigo='';this.autenticado=true;this.configurado=true;await this.carregar()}
     catch(e){this.erroLogin=e.message}
   },
-  async sair(){await this.api('POST','logout');this.autenticado=false;this.setores=[];this.maquinas=[]},
+  async sair(){await this.api('POST','logout');this.autenticado=false;this.setores=[];this.maquinas=[];this.impressoras=[]},
   aviso(t){this.msg=t;setTimeout(()=>this.msg='',1800)},
 
   // listagem
-  get grupos(){
-    const q=this.busca.toLowerCase().trim(),c=(a,b)=>String(a).localeCompare(String(b),'pt',{numeric:true,sensitivity:'base'});
-    const l=this.maquinas.filter(m=>(!this.setorSel||m.setor_id===this.setorSel)&&(!q||[m.setor_nome,m.nome,m.referencia,m.anydesk_id,m.hostname,m.ip,m.obs,m.impressora_nome].join(' ').toLowerCase().includes(q)))
-      .sort((a,b)=>c(a.setor_nome,b.setor_nome)||c(a.nome,b.nome));
-    const out=[];
-    for(const m of l){let s=out.find(x=>x.setor===m.setor_nome);if(!s)out.push(s={setor:m.setor_nome,itens:[]});s.itens.push(m)}
+  // cada palavra digitada precisa aparecer em algum campo; acentos e maiúsculas não importam
+  achou(tipo,x){
+    const q=norm(this.busca).trim();if(!q)return true;
+    const id=q.replace(/[\s-]/g,'');
+    if(/^\d{3,}$/.test(id)&&x.anydesk_id?.includes(id))return true;
+    const t=norm(CAMPOS[tipo].map(k=>x[k]).join(' '));return q.split(/\s+/).every(p=>t.includes(p));
+  },
+  agrupar(tipo){
+    const {k,d}=this.ord[tipo],out=[];
+    const l=this[tipo].filter(x=>(!this.setorSel||x.setor_id===this.setorSel)&&this.achou(tipo,x))
+      .sort((a,b)=>comparar(a.setor_nome,b.setor_nome)||(!a[k]-!b[k])||d*comparar(a[k],b[k])||comparar(a.nome,b.nome));
+    for(const x of l){if(out.at(-1)?.id!==x.setor_id)out.push({id:x.setor_id,setor:x.setor_nome,itens:[]});out.at(-1).itens.push(x)}
     return out;
   },
-  get gruposImp(){
-    const q=this.busca.toLowerCase().trim(),c=(a,b)=>String(a).localeCompare(String(b),'pt',{numeric:true,sensitivity:'base'});
-    const l=this.impressoras.filter(i=>(!this.setorSel||i.setor_id===this.setorSel)&&(!q||[i.setor_nome,i.nome,i.modelo,i.ip,i.referencia,i.obs].join(' ').toLowerCase().includes(q)))
-      .sort((a,b)=>c(a.setor_nome,b.setor_nome)||c(a.nome,b.nome));
-    const out=[];
-    for(const i of l){let s=out.find(x=>x.setor===i.setor_nome);if(!s)out.push(s={setor:i.setor_nome,itens:[]});s.itens.push(i)}
-    return out;
+  get grupos(){return this.agrupar('maquinas')},
+  get gruposImp(){return this.agrupar('impressoras')},
+  ordenar(tipo,k){const o=this.ord[tipo];this.ord[tipo]={k,d:o.k===k?-o.d:1}},
+  ariaOrd(tipo,k){const o=this.ord[tipo];return o.k!==k?'none':o.d>0?'ascending':'descending'},
+
+  // rede
+  async verRede(){
+    if(!this.autenticado||document.hidden)return;
+    try{this.rede=await this.api('GET','status');if(this.aba==='mapa')this.montarGrafo()}catch{}
   },
+  noAr(ip){return ip in this.rede?(this.rede[ip]?'on':'off'):''},
+  noArTxt(ip){return{on:'Responde na rede',off:'Sem resposta na rede (desligado ou bloqueando ping)'}[this.noAr(ip)]||(ip?'Ainda não verificado':'Sem IP cadastrado')},
+
   pcsDa(id){return this.maquinas.filter(m=>m.impressora_id===id)},
 
   // impressoras
@@ -60,32 +80,35 @@ function app(){return{
     if(this.aba!=='mapa'){_grafo=null;return}
     const svg=this.$refs.svg;if(!svg)return;
     if(!_grafo||_grafo.svg!==svg)_grafo=Grafo(svg,id=>{this.noSel=id});
-    const nodes=[],links=[],ids=new Set(),add=(id,tipo,label)=>{if(!ids.has(id)){ids.add(id);nodes.push({id,tipo,label})}};
-    for(const s of this.setores)if(!this.setorSel||s.id===this.setorSel)add('s'+s.id,'s',s.nome);
-    for(const m of this.maquinas.filter(m=>!this.setorSel||m.setor_id===this.setorSel)){
-      add('p'+m.id,'p',m.nome);links.push(['s'+m.setor_id,'p'+m.id]);
-      const i=m.impressora_id&&this.impressoras.find(x=>x.id===m.impressora_id);
-      if(i){add('i'+i.id,'i',i.nome);links.push(['p'+m.id,'i'+i.id])}
-    }
-    for(const i of this.impressoras)if((!this.setorSel||i.setor_id===this.setorSel)&&!ids.has('i'+i.id)){add('i'+i.id,'i',i.nome);links.push(['s'+i.setor_id,'i'+i.id])}
-    _grafo.set({nodes,links});
-    if(this.noSel&&!ids.has(this.noSel))this.noSel=null;
-    _grafo.select(this.noSel);
+    const grupos=new Map(),ligacoes=[];
+    const bloco=(id,nome)=>{if(!grupos.has(id))grupos.set(id,{id:'s'+id,label:nome,itens:[]});return grupos.get(id)};
+    const porNome=(a,b)=>comparar(a.nome,b.nome),visivel=x=>!this.setorSel||x.setor_id===this.setorSel;
+    for(const s of this.setores)if(!this.setorSel||s.id===this.setorSel)bloco(s.id,s.nome);
+    const pcs=this.maquinas.filter(visivel).sort(porNome),usadas=new Set(pcs.map(m=>m.impressora_id));
+    for(const m of pcs){bloco(m.setor_id,m.setor_nome).itens.push({id:'p'+m.id,tipo:'p',label:m.nome,rede:this.noAr(m.ip)});if(m.impressora_id)ligacoes.push(['p'+m.id,'i'+m.impressora_id])}
+    // com um setor filtrado, mostra também a impressora de outro setor que ele usa
+    for(const i of [...this.impressoras].sort(porNome))if(visivel(i)||usadas.has(i.id))bloco(i.setor_id,i.setor_nome).itens.push({id:'i'+i.id,tipo:'i',label:i.nome,rede:this.noAr(i.ip)});
+    _grafo.set({grupos:[...grupos.values()],ligacoes});
+    if(this.noSel&&!_grafo.tem(this.noSel))this.noSel=null;
+    _grafo.select(this.noSel);this.destacarMapa();
   },
+  achadosMapa(){return [...this.maquinas.filter(m=>this.achou('maquinas',m)).map(m=>'p'+m.id),...this.impressoras.filter(i=>this.achou('impressoras',i)).map(i=>'i'+i.id)].filter(id=>_grafo?.tem(id))},
+  destacarMapa(){_grafo&&_grafo.destacar(this.busca.trim()?new Set(this.achadosMapa()):null)},
+  irPrimeiro(){if(this.aba!=='mapa'||!this.busca.trim())return;const id=this.achadosMapa()[0];id?this.irPara(id):this.aviso('Nada encontrado no mapa')},
   resetMapa(){_grafo&&_grafo.reset()},
-  irPara(id){this.noSel=id;_grafo&&_grafo.select(id)},
+  irPara(id){this.noSel=id;if(_grafo){_grafo.select(id);_grafo.focar(id)}},
   get det(){
     const n=this.noSel;if(!n)return null;const id=Number(n.slice(1));
     if(n[0]==='p'){
       const m=this.maquinas.find(x=>x.id===id);if(!m)return null;
-      return{titulo:m.nome,subtitulo:'PC · '+m.setor_nome,anydesk:m.anydesk_id,
+      return{titulo:m.nome,subtitulo:'PC · '+m.setor_nome,anydesk:m.anydesk_id,ip:m.ip,
         campos:[['Referência',m.referencia],['Nome da máquina',m.hostname],['IP',m.ip],['Observações',m.obs]].filter(c=>c[1]).map(([k,v])=>({k,v})),
         ligTitulo:'Ligado a',ligacoes:[{id:'s'+m.setor_id,texto:'Setor: '+m.setor_nome},...(m.impressora_id?[{id:'i'+m.impressora_id,texto:'Impressora: '+m.impressora_nome}]:[])],
         editar:()=>this.editarMaquina(m)};
     }
     if(n[0]==='i'){
       const i=this.impressoras.find(x=>x.id===id);if(!i)return null;
-      return{titulo:i.nome,subtitulo:'Impressora · '+i.setor_nome,
+      return{titulo:i.nome,subtitulo:'Impressora · '+i.setor_nome,ip:i.ip,
         campos:[['Modelo',i.modelo],['IP',i.ip],['Referência',i.referencia],['Observações',i.obs]].filter(c=>c[1]).map(([k,v])=>({k,v})),
         ligTitulo:'PCs que usam',ligacoes:this.pcsDa(id).map(m=>({id:'p'+m.id,texto:m.nome+' ('+m.setor_nome+')'})),
         editar:()=>this.editarImpressora(i)};
@@ -123,7 +146,21 @@ function app(){return{
   },
 
   // backup
-  async abrirBackup(){this.erroBk='';this.bk=await this.api('GET','backup');this.bkDir=this.bk.dir},
-  async salvarBackup(){try{this.bk=await this.api('PUT','backup',{dir:this.bkDir});this.bkDir=this.bk.dir;this.aviso('Pasta salva')}catch(e){this.erroBk=e.message}},
-  async backupAgora(){this.erroBk='';try{this.bk=await this.api('POST','backup/agora');this.aviso('Backup feito')}catch(e){this.erroBk=e.message}}
+  mostrarBackup(b){this.bk=b;this.bkDir=b.dir;this.bkSel=b.copias[0]?.nome||''},
+  dataHora(d){return new Date(d).toLocaleString('pt-BR',{dateStyle:'short',timeStyle:'short'})},
+  async abrirBackup(){this.erroBk='';try{this.mostrarBackup(await this.api('GET','backup'))}catch(e){this.aviso(e.message)}},
+  async salvarBackup(){this.erroBk='';try{this.mostrarBackup(await this.api('PUT','backup',{dir:this.bkDir}));this.aviso('Pasta salva')}catch(e){this.erroBk=e.message}},
+  async backupAgora(){this.erroBk='';try{this.mostrarBackup(await this.api('POST','backup/agora'));this.aviso('Backup feito')}catch(e){this.erroBk=e.message}},
+  async restaurar(){
+    const c=this.bk.copias.find(c=>c.nome===this.bkSel);if(!c)return;
+    if(!confirm(`Restaurar a cópia de ${this.dataHora(c.em)}?\n\nTodos os cadastros atuais serão substituídos pelos dessa cópia. Antes disso, o banco atual é salvo na pasta de backup.`))return;
+    this.erroBk='';
+    try{await this.api('POST','backup/restaurar',{arquivo:c.nome});this.bk=null;this.setorSel=null;this.noSel=null;await this.carregar();this.aviso('Cópia restaurada')}catch(e){this.erroBk=e.message}
+  },
+
+  // senha
+  async trocarSenha(){
+    if(this.pw.nova!==this.pw.repete){this.erroPw='As senhas novas não são iguais.';return}
+    try{await this.api('PUT','senha',{atual:this.pw.atual,nova:this.pw.nova});this.pw=null;this.aviso('Senha alterada')}catch(e){this.erroPw=e.message}
+  }
 }}

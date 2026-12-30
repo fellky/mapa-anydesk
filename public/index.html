@@ -15,6 +15,7 @@
     <p x-text="configurado ? 'Entre para consultar as máquinas.' : 'Primeiro acesso: defina o usuário e a senha que você e a outra pessoa vão usar.'"></p>
     <div class="campo"><label>Usuário</label><input x-model="lg.usuario" autofocus @keydown.enter="entrar()"></div>
     <div class="campo"><label>Senha</label><input type="password" x-model="lg.senha" @keydown.enter="entrar()"></div>
+    <div class="campo" x-show="!configurado"><label>Código do servidor</label><input x-model="lg.codigo" autocomplete="off" @keydown.enter="entrar()"><p class="dica">Está no servidor, no arquivo <code>data\codigo-primeiro-acesso.txt</code>.</p></div>
     <button class="pri" @click="entrar()" x-text="configurado ? 'Entrar' : 'Criar acesso'"></button>
     <p class="erro" x-show="erroLogin" x-text="erroLogin"></p>
   </div>
@@ -35,6 +36,7 @@
     <button class="item" @click="editarSetor(null)">+ Novo setor</button>
     <div class="rod">
       <button class="item" @click="abrirBackup()">Backup</button>
+      <button class="item" @click="erroPw='';pw={atual:'',nova:'',repete:''}">Trocar senha</button>
       <button class="item" @click="sair()">Sair</button>
     </div>
   </aside>
@@ -45,9 +47,12 @@
       <button :class="{on:aba==='impressoras'}" @click="aba='impressoras'">Impressoras</button>
       <button :class="{on:aba==='mapa'}" @click="aba='mapa'">Mapa</button>
     </div>
-    <div class="topo" x-show="aba!=='mapa'">
-      <input type="search" placeholder="Buscar por nome, referência, ID, IP, observação…" x-model="busca">
+    <div class="topo">
+      <input type="search" placeholder="Buscar por nome, referência, ID, IP, observação…" aria-label="Buscar" x-model="busca" @keydown.enter="irPrimeiro()">
+      <span class="mu peq" x-show="aba==='mapa' && busca.trim()">Enter vai até o primeiro resultado</span>
       <span class="esp"></span>
+      <button x-show="aba==='mapa'" @click="resetMapa()">Centralizar</button>
+      <a class="btn" x-show="aba!=='mapa'" :href="'/api/exportar/'+aba" download title="Baixa a lista completa para abrir no Excel" x-text="aba==='impressoras' ? 'Exportar impressoras' : 'Exportar máquinas'"></a>
       <button class="pri" x-show="aba==='maquinas'" @click="editarMaquina(null)" :disabled="!setores.length">Nova máquina</button>
       <button class="pri" x-show="aba==='impressoras'" @click="editarImpressora(null)" :disabled="!setores.length">Nova impressora</button>
     </div>
@@ -55,78 +60,82 @@
     <div class="vazio" x-show="!setores.length">Comece criando um setor, como UTI ou Recepção, no menu à esquerda.</div>
     <div class="vazio" x-show="aba==='maquinas' && setores.length && !grupos.length">Nenhuma máquina encontrada.</div>
 
-    <template x-for="sg in (aba==='maquinas' ? grupos : [])" :key="sg.setor">
-      <section>
-        <h2 class="setor-t" x-text="sg.setor"></h2>
-        <div class="posto">
+    <div class="tab" x-show="aba==='maquinas' && grupos.length">
+      <table>
+        <thead><tr>
+            <th :aria-sort="ariaOrd('maquinas','nome')"><button @click="ordenar('maquinas','nome')">PC</button></th>
+            <th :aria-sort="ariaOrd('maquinas','anydesk_id')"><button @click="ordenar('maquinas','anydesk_id')">ID do AnyDesk</button></th>
+            <th :aria-sort="ariaOrd('maquinas','referencia')"><button @click="ordenar('maquinas','referencia')">Referência</button></th>
+            <th :aria-sort="ariaOrd('maquinas','impressora_nome')"><button @click="ordenar('maquinas','impressora_nome')">Impressora</button></th>
+            <th :aria-sort="ariaOrd('maquinas','hostname')"><button @click="ordenar('maquinas','hostname')">Nome na rede</button></th>
+            <th :aria-sort="ariaOrd('maquinas','ip')"><button @click="ordenar('maquinas','ip')">IP</button></th>
+            <th><span class="oculto">Ações</span></th>
+        </tr></thead>
+        <template x-for="sg in (aba==='maquinas' ? grupos : [])" :key="sg.id">
+          <tbody>
+            <tr class="grupo"><th colspan="7" scope="rowgroup"><span x-text="sg.setor"></span> <span class="mu" x-text="sg.itens.length"></span></th></tr>
             <template x-for="m in sg.itens" :key="m.id">
-              <div class="lin">
-                <div class="nome" x-text="m.nome"></div>
-                <div>
-                  <div x-text="m.referencia || '—'" :class="{mu:!m.referencia}"></div>
-                  <div class="mu peq" x-show="m.obs" x-text="m.obs"></div>
-                  <div class="mu peq" x-show="m.impressora_nome" x-text="'Impressora: '+m.impressora_nome"></div>
-                </div>
-                <div class="id">
-                  <span x-text="fmt(m.anydesk_id) || '—'" :class="{mu:!m.anydesk_id}"></span>
-                  <template x-if="m.anydesk_id">
-                    <span><button @click="copiar(m.anydesk_id)">Copiar</button><a :href="'anydesk:'+m.anydesk_id" title="Abrir no AnyDesk">Abrir</a></span>
-                  </template>
-                </div>
-                <div class="mu peq" x-text="m.hostname || '—'"></div>
-                <div class="mu peq" x-text="m.ip || '—'"></div>
-                <div style="text-align:right">
-                  <button class="lnk" @click="editarMaquina(m)">Editar</button>
-                  <button class="lnk del" @click="excluirMaquina(m)">Excluir</button>
-                </div>
-              </div>
+              <tr>
+                <td class="nome"><i class="ponto" :class="noAr(m.ip)" :title="noArTxt(m.ip)"></i><span x-text="m.nome"></span><span class="oculto" x-text="noArTxt(m.ip)"></span></td>
+                <td><div class="id"><span class="num" x-text="fmt(m.anydesk_id) || '—'" :class="{mu:!m.anydesk_id}"></span>
+                  <template x-if="m.anydesk_id"><span class="bts"><a class="btn abrir" :href="'anydesk:'+m.anydesk_id" title="Conectar pelo AnyDesk">Abrir</a><button @click="copiar(m.anydesk_id)">Copiar</button></span></template></div></td>
+                <td><div x-text="m.referencia || '—'" :class="{mu:!m.referencia}"></div><div class="mu peq" x-show="m.obs" x-text="m.obs"></div></td>
+                <td class="mu peq" x-text="m.impressora_nome || '—'"></td>
+                <td class="mu peq" x-text="m.hostname || '—'"></td>
+                <td class="mu peq junto" x-text="m.ip || '—'"></td>
+                <td class="fim"><button class="lnk" @click="editarMaquina(m)">Editar</button><button class="lnk del" @click="excluirMaquina(m)">Excluir</button></td>
+              </tr>
             </template>
-        </div>
-      </section>
-    </template>
+          </tbody>
+        </template>
+      </table>
+    </div>
 
-    <template x-for="sg in (aba==='impressoras' ? gruposImp : [])" :key="sg.setor">
-      <section>
-        <h2 class="setor-t" x-text="sg.setor"></h2>
-        <div class="posto">
-          <template x-for="i in sg.itens" :key="i.id">
-            <div class="lin imp">
-              <div class="nome" x-text="i.nome"></div>
-              <div>
-                <div x-text="i.referencia || '—'" :class="{mu:!i.referencia}"></div>
-                <div class="mu peq" x-show="i.obs" x-text="i.obs"></div>
-              </div>
-              <div class="mu peq" x-text="i.modelo || '—'"></div>
-              <div class="mu peq" x-text="i.ip || '—'"></div>
-              <div class="mu peq" x-text="pcsDa(i.id).map(m=>m.nome+' ('+m.setor_nome+')').join(', ') || 'Nenhum PC ligado'"></div>
-              <div style="text-align:right">
-                <button class="lnk" @click="editarImpressora(i)">Editar</button>
-                <button class="lnk del" @click="excluirImpressora(i)">Excluir</button>
-              </div>
-            </div>
-          </template>
-        </div>
-      </section>
-    </template>
+    <div class="tab" x-show="aba==='impressoras' && gruposImp.length">
+      <table>
+        <thead><tr>
+            <th :aria-sort="ariaOrd('impressoras','nome')"><button @click="ordenar('impressoras','nome')">Impressora</button></th>
+            <th :aria-sort="ariaOrd('impressoras','referencia')"><button @click="ordenar('impressoras','referencia')">Referência</button></th>
+            <th :aria-sort="ariaOrd('impressoras','modelo')"><button @click="ordenar('impressoras','modelo')">Modelo</button></th>
+            <th :aria-sort="ariaOrd('impressoras','ip')"><button @click="ordenar('impressoras','ip')">IP</button></th>
+            <th>PCs que usam</th>
+            <th><span class="oculto">Ações</span></th>
+        </tr></thead>
+        <template x-for="sg in (aba==='impressoras' ? gruposImp : [])" :key="sg.id">
+          <tbody>
+            <tr class="grupo"><th colspan="6" scope="rowgroup"><span x-text="sg.setor"></span> <span class="mu" x-text="sg.itens.length"></span></th></tr>
+            <template x-for="i in sg.itens" :key="i.id">
+              <tr>
+                <td class="nome"><i class="ponto" :class="noAr(i.ip)" :title="noArTxt(i.ip)"></i><span x-text="i.nome"></span><span class="oculto" x-text="noArTxt(i.ip)"></span></td>
+                <td><div x-text="i.referencia || '—'" :class="{mu:!i.referencia}"></div><div class="mu peq" x-show="i.obs" x-text="i.obs"></div></td>
+                <td class="mu peq junto" x-text="i.modelo || '—'"></td>
+                <td class="mu peq junto" x-text="i.ip || '—'"></td>
+                <td class="mu peq" x-text="pcsDa(i.id).map(m=>m.nome+' ('+m.setor_nome+')').join(', ') || 'Nenhum PC ligado'"></td>
+                <td class="fim"><button class="lnk" @click="editarImpressora(i)">Editar</button><button class="lnk del" @click="excluirImpressora(i)">Excluir</button></td>
+              </tr>
+            </template>
+          </tbody>
+        </template>
+      </table>
+    </div>
     <div class="vazio" x-show="aba==='impressoras' && setores.length && !gruposImp.length">Nenhuma impressora encontrada. Cadastre aqui e depois escolha a impressora no formulário do PC.</div>
 
     <template x-if="aba==='mapa'">
       <div class="mapa">
         <div class="mapa-area">
           <svg x-ref="svg" class="grafo"></svg>
-          <div class="legenda"><span><i class="s"></i>Setor</span><span><i class="p"></i>PC</span><span><i class="q"></i>Impressora</span></div>
-          <button class="reset" @click="resetMapa()">Centralizar</button>
-          <div class="vazio vazio-mapa" x-show="!maquinas.length">Cadastre máquinas para ver o mapa.</div>
+          <div class="legenda"><span><i class="q"></i>Impressora</span><span><i class="ponto on"></i>Responde na rede</span><span><i class="ponto off"></i>Sem resposta</span><span>Clique em um item para ver os detalhes</span></div>
+          <div class="vazio vazio-mapa" x-show="setores.length && !maquinas.length && !impressoras.length">Cadastre máquinas para ver o mapa.</div>
         </div>
-        <div class="painel">
-          <p class="mu" x-show="!det">Clique em um item do mapa para ver os detalhes.</p>
+        <div class="painel" x-show="det">
           <template x-if="det">
             <div>
               <h2 x-text="det.titulo"></h2>
               <p class="mu" style="margin:2px 0 14px" x-text="det.subtitulo"></p>
+              <p class="peq" x-show="det.ip"><i class="ponto" :class="noAr(det.ip)"></i><span x-text="noArTxt(det.ip)"></span></p>
               <template x-if="det.anydesk">
                 <div class="cp"><div class="k">ID do AnyDesk</div>
-                  <div class="id"><span x-text="fmt(det.anydesk)"></span><button @click="copiar(det.anydesk)">Copiar</button><a :href="'anydesk:'+det.anydesk">Abrir</a></div>
+                  <div class="id"><span class="num" x-text="fmt(det.anydesk)"></span><a class="btn abrir" :href="'anydesk:'+det.anydesk">Abrir</a><button @click="copiar(det.anydesk)">Copiar</button></div>
                 </div>
               </template>
               <template x-for="c in det.campos" :key="c.k"><div class="cp"><div class="k" x-text="c.k"></div><div class="val" x-text="c.v"></div></div></template>
@@ -201,15 +210,37 @@
   <div class="fundo" x-show="bk" @keydown.escape.window="bk=null" @click.self="bk=null">
     <div class="modal" style="max-width:480px" x-show="bk">
       <h2>Backup do banco</h2>
-      <p class="mu" style="margin-top:0">Uma cópia diária é feita automaticamente (as 30 mais recentes são mantidas). Use um caminho do servidor, como <code>D:\backups\anydesk</code>.</p>
-      <label>Pasta de backup</label>
+      <p class="mu" style="margin-top:0">Uma cópia diária é feita automaticamente e as <span x-text="bk?.manter"></span> mais recentes são mantidas.</p>
+      <label>Pasta de backup (caminho no servidor)</label>
       <input x-model="bkDir">
-      <p class="mu peq" x-show="bk?.ultimo" x-text="bk?.ultimo ? 'Último backup: ' + new Date(bk.ultimo.em).toLocaleString('pt-BR') : ''"></p>
+      <p class="alerta" x-show="bk?.padrao">As cópias estão no mesmo disco do banco. Se ele falhar, você perde os dois. Prefira outro disco ou uma pasta de rede.</p>
+      <p class="mu peq" x-show="bk?.ultimo" x-text="bk?.ultimo ? 'Último backup: ' + dataHora(bk.ultimo.em) : ''"></p>
+      <p class="erro" x-show="bk?.erro" x-text="bk?.erro ? 'O backup de ' + dataHora(bk.erro.em) + ' falhou: ' + bk.erro.msg : ''"></p>
+      <div class="restaura" x-show="bk?.copias.length">
+        <label>Restaurar uma cópia</label>
+        <div><select x-model="bkSel"><template x-for="c in (bk?.copias || [])" :key="c.nome"><option :value="c.nome" x-text="dataHora(c.em) + (c.nome.startsWith('antes') ? ' (antes de restaurar)' : '')"></option></template></select>
+        <button @click="restaurar()">Restaurar</button></div>
+      </div>
       <p class="erro" x-show="erroBk" x-text="erroBk"></p>
       <div class="acoes">
         <button class="esq" @click="backupAgora()">Fazer backup agora</button>
         <button @click="bk=null">Fechar</button><button class="pri" @click="salvarBackup()">Salvar pasta</button>
       </div>
+    </div>
+  </div>
+
+  <!-- Modal: senha -->
+  <div class="fundo" x-show="pw" @keydown.escape.window="pw=null" @click.self="pw=null">
+    <div class="modal" style="max-width:380px">
+      <h2>Trocar senha</h2>
+      <template x-if="pw"><form id="fsenha" class="pilha" @submit.prevent="trocarSenha()">
+        <div><label>Senha atual</label><input type="password" autocomplete="current-password" x-model="pw.atual"></div>
+        <div><label>Nova senha</label><input type="password" autocomplete="new-password" x-model="pw.nova"></div>
+        <div><label>Repita a nova senha</label><input type="password" autocomplete="new-password" x-model="pw.repete"></div>
+      </form></template>
+      <p class="mu peq">Os outros computadores conectados precisarão entrar de novo.</p>
+      <p class="erro" x-show="erroPw" x-text="erroPw"></p>
+      <div class="acoes"><button @click="pw=null">Cancelar</button><button class="pri" form="fsenha">Salvar</button></div>
     </div>
   </div>
 </div>

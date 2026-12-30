@@ -1,24 +1,47 @@
 const express = require('express');
 const { DatabaseSync } = require('node:sqlite');
+const { execFile } = require('child_process');
 const crypto = require('crypto');
 const fs = require('fs');
+const net = require('net');
 const path = require('path');
 
-const PORT = process.env.PORT || 3030;
-const DATA = path.join(__dirname, 'data');
+const PORT = Number(process.argv[2] || process.env.PORT) || 3030;
+const DATA = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.join(__dirname, 'data');
 fs.mkdirSync(DATA, { recursive: true });
+
+// ---------- log (rodando como tarefa do Windows não há console para olhar) ----------
+const LOG = path.join(DATA, 'servidor.log');
+try { if (fs.statSync(LOG).size > 2e6) fs.renameSync(LOG, LOG + '.antigo'); } catch {}
+const log = (...a) => {
+  const linha = `${new Date().toLocaleString('sv-SE')} ${a.map(x => x instanceof Error ? x.stack : String(x)).join(' ')}`;
+  console.log(linha);
+  try { fs.appendFileSync(LOG, linha + '\n'); } catch {}
+};
+for (const ev of ['uncaughtException', 'unhandledRejection']) process.on(ev, e => { log('ERRO FATAL', e); process.exit(1); });
 
 // ---------- config (usuário, senha, pasta de backup) ----------
 const CFG = path.join(DATA, 'config.json');
 let cfg = {};
-try { cfg = JSON.parse(fs.readFileSync(CFG, 'utf8')); } catch {}
-const saveCfg = () => fs.writeFileSync(CFG, JSON.stringify(cfg, null, 2));
-if (!cfg.secret) { cfg.secret = crypto.randomBytes(32).toString('hex'); saveCfg(); }
+// Arquivo ilegível interrompe a inicialização: seguir em frente apagaria o acesso já configurado.
+if (fs.existsSync(CFG)) cfg = JSON.parse(fs.readFileSync(CFG, 'utf8'));
+const saveCfg = () => { fs.writeFileSync(CFG + '.tmp', JSON.stringify(cfg, null, 2)); fs.renameSync(CFG + '.tmp', CFG); };
+
+// Primeiro acesso exige um código que só quem está no servidor consegue ler.
+const ARQ_CODIGO = path.join(DATA, 'codigo-primeiro-acesso.txt');
+let codigoSetup = null;
+if (!cfg.hash) {
+  codigoSetup = crypto.randomBytes(5).toString('hex').toUpperCase();
+  fs.writeFileSync(ARQ_CODIGO, codigoSetup);
+} else fs.rmSync(ARQ_CODIGO, { force: true });
 
 // ---------- banco ----------
-const db = new DatabaseSync(path.join(DATA, 'mapa.db'));
-db.exec('PRAGMA foreign_keys = ON');
-db.exec(`
+const BANCO = path.join(DATA, 'mapa.db');
+let db;
+function abrirBanco() {
+  db = new DatabaseSync(BANCO);
+  db.exec('PRAGMA foreign_keys = ON');
+  db.exec(`
 CREATE TABLE IF NOT EXISTS setores (
   id INTEGER PRIMARY KEY, nome TEXT NOT NULL UNIQUE);
 CREATE TABLE IF NOT EXISTS impressoras (
@@ -40,134 +63,291 @@ CREATE TABLE IF NOT EXISTS maquinas (
   obs TEXT NOT NULL DEFAULT '',
   impressora_id INTEGER REFERENCES impressoras(id) ON DELETE SET NULL,
   atualizado_em TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS sessoes (hash TEXT PRIMARY KEY, expira INTEGER NOT NULL);
 `);
-// bancos criados antes: 'posicao' virou 'referencia' (colunas antigas sem uso ficam no arquivo, sem problema)
-try { db.exec('ALTER TABLE maquinas RENAME COLUMN posicao TO referencia'); } catch {}
-try { db.exec('ALTER TABLE maquinas ADD COLUMN impressora_id INTEGER REFERENCES impressoras(id) ON DELETE SET NULL'); } catch {}
+  // bancos criados antes: 'posicao' virou 'referencia' (colunas antigas sem uso ficam no arquivo, sem problema)
+  try { db.exec('ALTER TABLE maquinas RENAME COLUMN posicao TO referencia'); } catch {}
+  try { db.exec('ALTER TABLE maquinas ADD COLUMN impressora_id INTEGER REFERENCES impressoras(id) ON DELETE SET NULL'); } catch {}
+}
+abrirBanco();
 
-// ---------- sessão (cookie assinado, sem dependências) ----------
+// ---------- sessão (guardada no banco, então "Sair" e a troca de senha encerram de verdade) ----------
+const DURACAO = 12 * 3600e3;
 const hashPw = (pw, salt) => crypto.scryptSync(pw, salt, 64).toString('hex');
-const sign = v => crypto.createHmac('sha256', cfg.secret).update(v).digest('hex');
-const makeToken = () => { const exp = String(Date.now() + 12 * 3600e3); return `${exp}.${sign(exp)}`; };
-const validToken = t => {
-  const [exp, sig] = String(t || '').split('.');
-  return !!sig && sig.length === 64 && Number(exp) > Date.now() &&
-    crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(sign(exp)));
+const hashToken = t => crypto.createHash('sha256').update(t).digest('hex');
+const getCookie = req => (req.headers.cookie || '').split('; ').find(c => c.startsWith('mapa_sid='))?.slice(9);
+const cookie = (valor, idade) => `mapa_sid=${valor}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${idade}`;
+const logado = req => {
+  const t = getCookie(req);
+  return !!t && !!db.prepare('SELECT 1 FROM sessoes WHERE hash = ? AND expira > ?').get(hashToken(t), Date.now());
 };
-const getCookie = req => (req.headers.cookie || '').split('; ').find(c => c.startsWith('sid='))?.slice(4);
-const setSession = res => res.setHeader("Set-Cookie", `sid=${makeToken()}; HttpOnly; SameSite=Lax; Path=/; Max-Age=43200`);
-const auth = (req, res, next) => validToken(getCookie(req)) ? next() : res.status(401).json({ erro: 'Sessão expirada. Entre novamente.' });
+const setSession = res => {
+  const t = crypto.randomBytes(32).toString('hex');
+  db.prepare('DELETE FROM sessoes WHERE expira <= ?').run(Date.now());
+  db.prepare('INSERT INTO sessoes (hash, expira) VALUES (?, ?)').run(hashToken(t), Date.now() + DURACAO);
+  res.setHeader('Set-Cookie', cookie(t, DURACAO / 1000));
+};
+const auth = (req, res, next) => logado(req) ? next() : res.status(401).json({ erro: 'Sessão expirada. Entre novamente.' });
+const senhaConfere = senha => crypto.timingSafeEqual(Buffer.from(hashPw(String(senha || ''), cfg.salt)), Buffer.from(cfg.hash));
+const definirSenha = senha => { cfg.salt = crypto.randomBytes(16).toString('hex'); cfg.hash = hashPw(senha, cfg.salt); saveCfg(); };
+const senhaValida = s => typeof s === 'string' && s.length >= 6;
 
-const fails = {};
+// 5 erros em 10 minutos bloqueiam novas tentativas daquele computador
+const fails = new Map();
+const bloqueado = req => {
+  const f = fails.get(req.ip);
+  if (f && Date.now() - f.t > 600e3) { fails.delete(req.ip); return false; }
+  return !!f && f.n >= 5;
+};
+const falhou = req => { const f = fails.get(req.ip) || { n: 0, t: Date.now() }; f.n++; fails.set(req.ip, f); };
+const MUITAS = { erro: 'Muitas tentativas. Aguarde 10 minutos.' };
+
 const app = express();
+app.disable('x-powered-by');
+app.use((req, res, next) => {
+  res.set({ 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'same-origin' });
+  if (req.path.startsWith('/api/')) res.set('Cache-Control', 'no-store');
+  next();
+});
 app.use(express.json());
 app.use(express.static(path.join(__dirname, 'public')));
 app.get('/vendor/alpine.js', (_, res) => res.sendFile(path.join(__dirname, 'node_modules/alpinejs/dist/cdn.min.js')));
 
-app.get('/api/estado', (req, res) => res.json({ configurado: !!cfg.hash, autenticado: validToken(getCookie(req)) }));
+app.get('/api/estado', (req, res) => res.json({ configurado: !!cfg.hash, autenticado: logado(req) }));
 
 app.post('/api/setup', (req, res) => {
   if (cfg.hash) return res.status(403).json({ erro: 'Acesso já configurado.' });
-  const { usuario, senha } = req.body;
-  if (!usuario?.trim() || (senha || '').length < 6) return res.status(400).json({ erro: 'Informe usuário e uma senha com 6 caracteres ou mais.' });
-  cfg.user = usuario.trim(); cfg.salt = crypto.randomBytes(16).toString('hex'); cfg.hash = hashPw(senha, cfg.salt);
-  saveCfg(); setSession(res); res.json({ ok: true });
+  if (bloqueado(req)) return res.status(429).json(MUITAS);
+  const { usuario, senha, codigo } = req.body;
+  if (String(codigo || '').trim().toUpperCase() !== codigoSetup) {
+    falhou(req); return res.status(403).json({ erro: 'Código incorreto. Ele está no servidor, em data\\codigo-primeiro-acesso.txt.' });
+  }
+  if (typeof usuario !== 'string' || !usuario.trim() || !senhaValida(senha)) return res.status(400).json({ erro: 'Informe usuário e uma senha com 6 caracteres ou mais.' });
+  cfg.user = usuario.trim(); definirSenha(senha);
+  codigoSetup = null; fs.rmSync(ARQ_CODIGO, { force: true });
+  setSession(res); res.json({ ok: true });
 });
 
 app.post('/api/login', (req, res) => {
-  const f = fails[req.ip] || { n: 0, t: Date.now() };
-  if (Date.now() - f.t > 600e3) { f.n = 0; f.t = Date.now(); }
-  if (f.n >= 5) return res.status(429).json({ erro: 'Muitas tentativas. Aguarde alguns minutos.' });
+  if (bloqueado(req)) return res.status(429).json(MUITAS);
   const { usuario, senha } = req.body;
-  const ok = cfg.hash && usuario === cfg.user &&
-    crypto.timingSafeEqual(Buffer.from(hashPw(String(senha || ''), cfg.salt)), Buffer.from(cfg.hash));
-  if (!ok) { f.n++; fails[req.ip] = f; return res.status(401).json({ erro: 'Usuário ou senha incorretos.' }); }
-  delete fails[req.ip]; setSession(res); res.json({ ok: true });
+  if (!cfg.hash || usuario !== cfg.user || !senhaConfere(senha)) { falhou(req); return res.status(401).json({ erro: 'Usuário ou senha incorretos.' }); }
+  fails.delete(req.ip); setSession(res); res.json({ ok: true });
 });
 
-app.post('/api/logout', (_, res) => { res.setHeader('Set-Cookie', 'sid=; Path=/; Max-Age=0'); res.json({ ok: true }); });
+app.post('/api/logout', (req, res) => {
+  const t = getCookie(req);
+  if (t) db.prepare('DELETE FROM sessoes WHERE hash = ?').run(hashToken(t));
+  res.setHeader('Set-Cookie', cookie('', 0)); res.json({ ok: true });
+});
+
+app.put('/api/senha', auth, (req, res) => {
+  if (bloqueado(req)) return res.status(429).json(MUITAS);
+  if (!senhaConfere(req.body.atual)) { falhou(req); return res.status(400).json({ erro: 'A senha atual está incorreta.' }); }
+  if (!senhaValida(req.body.nova)) return res.status(400).json({ erro: 'A nova senha precisa ter 6 caracteres ou mais.' });
+  fails.delete(req.ip); definirSenha(req.body.nova);
+  db.exec('DELETE FROM sessoes'); setSession(res); res.json({ ok: true });
+});
 
 // ---------- setores ----------
+const norm = s => String(s).normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().replace(/\s+/g, ' ').trim();
 app.get('/api/setores', auth, (_, res) => res.json(db.prepare(
   `SELECT s.*, (SELECT COUNT(*) FROM maquinas m WHERE m.setor_id = s.id) AS total FROM setores s ORDER BY s.nome COLLATE NOCASE`).all()));
 
-const nomeSetor = req => String(req.body.nome || '').trim();
+const lerSetor = (req, id = 0) => {
+  const nome = String(req.body.nome || '').trim();
+  if (!nome) return { status: 400, erro: 'Informe o nome do setor.' };
+  const igual = db.prepare('SELECT id, nome FROM setores').all().find(s => s.id !== id && norm(s.nome) === norm(nome));
+  return igual ? { status: 409, erro: `Já existe o setor "${igual.nome}".` } : { nome };
+};
+const naoAchou = res => res.status(404).json({ erro: 'Este item não existe mais. Atualize a página.' });
 app.post('/api/setores', auth, (req, res) => {
-  if (!nomeSetor(req)) return res.status(400).json({ erro: 'Informe o nome do setor.' });
-  try { res.json({ id: db.prepare('INSERT INTO setores (nome) VALUES (?)').run(nomeSetor(req)).lastInsertRowid }); }
-  catch { res.status(409).json({ erro: 'Já existe um setor com esse nome.' }); }
+  const s = lerSetor(req); if (s.erro) return res.status(s.status).json({ erro: s.erro });
+  res.json({ id: db.prepare('INSERT INTO setores (nome) VALUES (?)').run(s.nome).lastInsertRowid });
 });
 app.put('/api/setores/:id', auth, (req, res) => {
-  if (!nomeSetor(req)) return res.status(400).json({ erro: 'Informe o nome do setor.' });
-  try { db.prepare('UPDATE setores SET nome = ? WHERE id = ?').run(nomeSetor(req), req.params.id); res.json({ ok: true }); }
-  catch { res.status(409).json({ erro: 'Já existe um setor com esse nome.' }); }
+  const s = lerSetor(req, Number(req.params.id)); if (s.erro) return res.status(s.status).json({ erro: s.erro });
+  if (!db.prepare('UPDATE setores SET nome = ? WHERE id = ?').run(s.nome, req.params.id).changes) return naoAchou(res);
+  res.json({ ok: true });
 });
 app.delete('/api/setores/:id', auth, (req, res) => {
-  try { db.prepare('DELETE FROM setores WHERE id = ?').run(req.params.id); res.json({ ok: true }); }
-  catch { res.status(409).json({ erro: 'Este setor ainda tem máquinas ou impressoras. Mova ou exclua esses itens primeiro.' }); }
+  const { n } = db.prepare('SELECT (SELECT COUNT(*) FROM maquinas WHERE setor_id = @id) + (SELECT COUNT(*) FROM impressoras WHERE setor_id = @id) AS n').get({ id: req.params.id });
+  if (n) return res.status(409).json({ erro: 'Este setor ainda tem máquinas ou impressoras. Mova ou exclua esses itens primeiro.' });
+  db.prepare('DELETE FROM setores WHERE id = ?').run(req.params.id); res.json({ ok: true });
 });
 
-// ---------- máquinas ----------
-const F = ['setor_id', 'nome', 'referencia', 'anydesk_id', 'hostname', 'ip', 'obs', 'impressora_id'];
-const limpar = b => {
-  const d = Object.fromEntries(F.map(k => [k, String(b[k] ?? '').trim()]));
-  d.setor_id = Number(d.setor_id); d.anydesk_id = d.anydesk_id.replace(/\D/g, ''); d.impressora_id = Number(d.impressora_id) || null; return d;
+// ---------- máquinas e impressoras ----------
+const existe = (tabela, id) => !!db.prepare(`SELECT 1 FROM ${tabela} WHERE id = ?`).get(id);
+// Só valida IP e ID quando mudam, para cadastros antigos continuarem editáveis.
+const validaComum = (d, antes) => !existe('setores', d.setor_id) ? 'Escolha o setor.' :
+  d.ip && d.ip !== antes?.ip && !net.isIP(d.ip) ? 'IP inválido. Exemplo: 192.168.0.10.' : null;
+
+const TIPOS = {
+  maquinas: {
+    campos: ['setor_id', 'nome', 'referencia', 'anydesk_id', 'hostname', 'ip', 'obs', 'impressora_id'],
+    lista: `SELECT m.*, s.nome AS setor_nome, i.nome AS impressora_nome FROM maquinas m JOIN setores s ON s.id = m.setor_id LEFT JOIN impressoras i ON i.id = m.impressora_id`,
+    extra: ', atualizado_em=CURRENT_TIMESTAMP',
+    limpar: d => { d.anydesk_id = d.anydesk_id.replace(/[\s.-]/g, ''); d.impressora_id = Number(d.impressora_id) || null; },
+    valida(d, antes) {
+      if (!d.nome) return 'Informe o nome do PC (ex.: PC1).';
+      if (d.impressora_id && !existe('impressoras', d.impressora_id)) return 'A impressora escolhida não existe mais.';
+      if (d.anydesk_id && d.anydesk_id !== antes?.anydesk_id) {
+        if (!/^\d{9,10}$/.test(d.anydesk_id)) return 'O ID do AnyDesk deve ter 9 ou 10 números.';
+        const dup = db.prepare('SELECT m.nome, s.nome AS setor FROM maquinas m JOIN setores s ON s.id = m.setor_id WHERE m.anydesk_id = ? AND m.id <> ?').get(d.anydesk_id, antes?.id ?? 0);
+        if (dup) return `Este ID do AnyDesk já está cadastrado em ${dup.nome} (${dup.setor}).`;
+      }
+      return null;
+    },
+    csv: [['Setor', 'setor_nome'], ['PC', 'nome'], ['ID AnyDesk', 'anydesk_id'], ['Hostname', 'hostname'], ['IP', 'ip'], ['Referência', 'referencia'], ['Impressora', 'impressora_nome'], ['Observações', 'obs']],
+  },
+  impressoras: {
+    campos: ['setor_id', 'nome', 'modelo', 'ip', 'referencia', 'obs'],
+    lista: `SELECT i.*, s.nome AS setor_nome FROM impressoras i JOIN setores s ON s.id = i.setor_id`,
+    extra: '',
+    limpar() {},
+    valida: d => d.nome ? null : 'Informe o nome da impressora.',
+    csv: [['Setor', 'setor_nome'], ['Impressora', 'nome'], ['Modelo', 'modelo'], ['IP', 'ip'], ['Referência', 'referencia'], ['Observações', 'obs']],
+  },
 };
-const valida = d => !d.setor_id ? 'Escolha o setor.' : !d.nome ? 'Informe o nome do PC (ex.: PC1).' : null;
 
-app.get('/api/maquinas', auth, (_, res) => res.json(db.prepare(
-  `SELECT m.*, s.nome AS setor_nome, i.nome AS impressora_nome FROM maquinas m JOIN setores s ON s.id = m.setor_id LEFT JOIN impressoras i ON i.id = m.impressora_id`).all()));
-app.post('/api/maquinas', auth, (req, res) => {
-  const d = limpar(req.body), e = valida(d); if (e) return res.status(400).json({ erro: e });
-  res.json({ id: db.prepare(`INSERT INTO maquinas (${F}) VALUES (${F.map(k => '@' + k)})`).run(d).lastInsertRowid });
-});
-app.put('/api/maquinas/:id', auth, (req, res) => {
-  const d = limpar(req.body), e = valida(d); if (e) return res.status(400).json({ erro: e });
-  db.prepare(`UPDATE maquinas SET ${F.map(k => `${k}=@${k}`)}, atualizado_em=CURRENT_TIMESTAMP WHERE id=@id`).run({ ...d, id: req.params.id });
-  res.json({ ok: true });
-});
-app.delete('/api/maquinas/:id', auth, (req, res) => { db.prepare('DELETE FROM maquinas WHERE id = ?').run(req.params.id); res.json({ ok: true }); });
+// Excel em português separa por ';'. O apóstrofo impede que um texto cadastrado vire fórmula.
+const celula = v => { let s = String(v ?? ''); if (/^[=+\-@\t\r]/.test(s)) s = "'" + s; return `"${s.replace(/"/g, '""')}"`; };
+const ordem = new Intl.Collator('pt', { numeric: true, sensitivity: 'base' });
 
-// ---------- impressoras ----------
-const PF = ['setor_id', 'nome', 'modelo', 'ip', 'referencia', 'obs'];
-const limparI = b => { const d = Object.fromEntries(PF.map(k => [k, String(b[k] ?? '').trim()])); d.setor_id = Number(d.setor_id); return d; };
-const validaI = d => !d.setor_id ? 'Escolha o setor.' : !d.nome ? 'Informe o nome da impressora.' : null;
-app.get('/api/impressoras', auth, (_, res) => res.json(db.prepare(
-  `SELECT i.*, s.nome AS setor_nome FROM impressoras i JOIN setores s ON s.id = i.setor_id`).all()));
-app.post('/api/impressoras', auth, (req, res) => {
-  const d = limparI(req.body), e = validaI(d); if (e) return res.status(400).json({ erro: e });
-  res.json({ id: db.prepare(`INSERT INTO impressoras (${PF}) VALUES (${PF.map(k => '@' + k)})`).run(d).lastInsertRowid });
+for (const [tipo, T] of Object.entries(TIPOS)) {
+  const ler = (req, antes) => {
+    const d = Object.fromEntries(T.campos.map(k => [k, String(req.body[k] ?? '').trim()]));
+    d.setor_id = Number(d.setor_id) || 0; T.limpar(d);
+    return { d, erro: validaComum(d, antes) || T.valida(d, antes) };
+  };
+  app.get(`/api/${tipo}`, auth, (_, res) => res.json(db.prepare(T.lista).all()));
+  app.post(`/api/${tipo}`, auth, (req, res) => {
+    const { d, erro } = ler(req); if (erro) return res.status(400).json({ erro });
+    res.json({ id: db.prepare(`INSERT INTO ${tipo} (${T.campos}) VALUES (${T.campos.map(k => '@' + k)})`).run(d).lastInsertRowid });
+  });
+  app.put(`/api/${tipo}/:id`, auth, (req, res) => {
+    const antes = db.prepare(`SELECT * FROM ${tipo} WHERE id = ?`).get(req.params.id); if (!antes) return naoAchou(res);
+    const { d, erro } = ler(req, antes); if (erro) return res.status(400).json({ erro });
+    db.prepare(`UPDATE ${tipo} SET ${T.campos.map(k => `${k}=@${k}`)}${T.extra} WHERE id=@id`).run({ ...d, id: antes.id });
+    res.json({ ok: true });
+  });
+  app.delete(`/api/${tipo}/:id`, auth, (req, res) => { db.prepare(`DELETE FROM ${tipo} WHERE id = ?`).run(req.params.id); res.json({ ok: true }); });
+  app.get(`/api/exportar/${tipo}`, auth, (_, res) => {
+    const linhas = db.prepare(T.lista).all().sort((a, b) => ordem.compare(a.setor_nome, b.setor_nome) || ordem.compare(a.nome, b.nome));
+    res.attachment(`${tipo}-${hoje()}.csv`).type('text/csv; charset=utf-8')
+      .send('\uFEFF' + [T.csv.map(c => celula(c[0])), ...linhas.map(l => T.csv.map(c => celula(l[c[1]])))].map(l => l.join(';')).join('\r\n'));
+  });
+}
+
+// ---------- status na rede (ping feito pelo servidor) ----------
+const WIN = process.platform === 'win32';
+const ping = ip => new Promise(ok => execFile('ping', WIN ? ['-n', '1', '-w', '1000', ip] : ['-c', '1', '-W', '1', ip],
+  // o ping do Windows devolve sucesso até para "host inacessível"; só a resposta de verdade traz TTL
+  { windowsHide: true, timeout: 5000 }, (e, saida) => ok(!e && (!WIN || net.isIPv6(ip) || /TTL=/i.test(saida)))));
+let statusCache = { em: 0, ips: {} }, statusAndamento = null;
+async function verificarStatus() {
+  const fila = [...new Set(db.prepare('SELECT ip FROM maquinas UNION SELECT ip FROM impressoras').all().map(x => x.ip))].filter(ip => net.isIP(ip));
+  const ips = {};
+  await Promise.all(Array.from({ length: 24 }, async () => { for (let ip; (ip = fila.pop());) ips[ip] = await ping(ip); }));
+  return statusCache = { em: Date.now(), ips };
+}
+app.get('/api/status', auth, (_, res, next) => {
+  if (Date.now() - statusCache.em < 30e3) return res.json(statusCache.ips);
+  statusAndamento ??= verificarStatus().finally(() => { statusAndamento = null; });
+  statusAndamento.then(s => res.json(s.ips), next);
 });
-app.put('/api/impressoras/:id', auth, (req, res) => {
-  const d = limparI(req.body), e = validaI(d); if (e) return res.status(400).json({ erro: e });
-  db.prepare(`UPDATE impressoras SET ${PF.map(k => `${k}=@${k}`)} WHERE id=@id`).run({ ...d, id: req.params.id });
-  res.json({ ok: true });
-});
-app.delete('/api/impressoras/:id', auth, (req, res) => { db.prepare('DELETE FROM impressoras WHERE id = ?').run(req.params.id); res.json({ ok: true }); });
 
 // ---------- backup ----------
+const MANTER = 30;
+const DIARIO = /^mapa-\d{4}-\d\d-\d\d\.db$/, SEGURANCA = /^antes-de-restaurar-[\d-]+\.db$/;
+const hoje = () => new Date().toLocaleDateString('sv-SE'); // AAAA-MM-DD no horário local
 const backupDir = () => cfg.backupDir || path.join(DATA, 'backups');
-async function fazerBackup() {
-  const dir = backupDir(); fs.mkdirSync(dir, { recursive: true });
-  const arquivo = path.join(dir, `mapa-${new Date().toISOString().slice(0, 10)}.db`);
-  fs.rmSync(arquivo, { force: true });
-  db.exec(`VACUUM INTO '${arquivo.replace(/'/g, "''")}'`);
-  fs.readdirSync(dir).filter(f => /^mapa-.*\.db$/.test(f)).sort().slice(0, -15).forEach(f => fs.unlinkSync(path.join(dir, f)));
-  cfg.ultimoBackup = { em: new Date().toISOString(), arquivo }; saveCfg(); return cfg.ultimoBackup;
+
+function conferirBanco(arquivo) {
+  const b = new DatabaseSync(arquivo, { readOnly: true });
+  try {
+    if (b.prepare('PRAGMA quick_check').get().quick_check !== 'ok') throw new Error('arquivo corrompido');
+    for (const t of ['setores', 'maquinas', 'impressoras']) b.prepare(`SELECT COUNT(*) FROM ${t}`).get();
+  } finally { b.close(); }
 }
-const backupInfo = () => ({ dir: backupDir(), padrao: !cfg.backupDir, ultimo: cfg.ultimoBackup || null });
+// Grava ao lado, confere e só então troca: uma falha nunca destrói a cópia anterior.
+function copiarBanco(destino) {
+  const tmp = destino + '.tmp';
+  fs.rmSync(tmp, { force: true });
+  try {
+    db.exec(`VACUUM INTO '${tmp.replace(/'/g, "''")}'`);
+    conferirBanco(tmp);
+    fs.renameSync(tmp, destino);
+  } catch (e) { try { fs.rmSync(tmp, { force: true }); } catch {} throw e; }
+}
+const limparAntigos = (dir, padrao, manter) => fs.readdirSync(dir).filter(f => padrao.test(f)).sort().slice(0, -manter).forEach(f => fs.unlinkSync(path.join(dir, f)));
+function fazerBackup() {
+  try {
+    const dir = backupDir(); fs.mkdirSync(dir, { recursive: true });
+    const arquivo = path.join(dir, `mapa-${hoje()}.db`);
+    copiarBanco(arquivo);
+    cfg.ultimoBackup = { em: new Date().toISOString(), dia: hoje(), arquivo }; delete cfg.erroBackup; saveCfg();
+    limparAntigos(dir, DIARIO, MANTER);
+  } catch (e) {
+    log('Falha no backup:', e);
+    cfg.erroBackup = { em: new Date().toISOString(), msg: e.message }; saveCfg(); throw e;
+  }
+}
+const listarBackups = () => {
+  try {
+    return fs.readdirSync(backupDir()).filter(f => DIARIO.test(f) || SEGURANCA.test(f))
+      .map(nome => ({ nome, em: fs.statSync(path.join(backupDir(), nome)).mtime.toISOString() })).sort((a, b) => b.em.localeCompare(a.em));
+  } catch { return []; }
+};
+const backupInfo = () => ({ dir: backupDir(), padrao: !cfg.backupDir, manter: MANTER, ultimo: cfg.ultimoBackup || null, erro: cfg.erroBackup || null, copias: listarBackups() });
+
 app.get('/api/backup', auth, (_, res) => res.json(backupInfo()));
 app.put('/api/backup', auth, (req, res) => {
   const dir = String(req.body.dir || '').trim();
+  if (dir && !path.isAbsolute(dir)) return res.status(400).json({ erro: 'Use o caminho completo, como D:\\backups\\anydesk.' });
   try {
-    if (dir) { fs.mkdirSync(dir, { recursive: true }); fs.accessSync(dir, fs.constants.W_OK); cfg.backupDir = dir; } else delete cfg.backupDir;
+    if (dir && path.resolve(dir) !== path.join(DATA, 'backups')) {
+      // grava um arquivo de verdade: no Windows, accessSync não confere as permissões da pasta
+      fs.mkdirSync(dir, { recursive: true });
+      const teste = path.join(dir, `.teste-${process.pid}`); fs.writeFileSync(teste, ''); fs.rmSync(teste);
+      cfg.backupDir = dir;
+    } else delete cfg.backupDir;
     saveCfg(); res.json(backupInfo());
   } catch { res.status(400).json({ erro: 'Não foi possível usar essa pasta. Confira o caminho e a permissão de escrita.' }); }
 });
-app.post('/api/backup/agora', auth, async (_, res) => {
-  try { await fazerBackup(); res.json(backupInfo()); } catch (e) { res.status(500).json({ erro: 'Falha ao gravar o backup: ' + e.message }); }
+app.post('/api/backup/agora', auth, (_, res) => {
+  try { fazerBackup(); res.json(backupInfo()); } catch (e) { res.status(500).json({ erro: 'Falha ao gravar o backup: ' + e.message }); }
 });
-const backupDiario = () => { if (cfg.ultimoBackup?.em.slice(0, 10) !== new Date().toISOString().slice(0, 10)) fazerBackup().catch(console.error); };
+app.post('/api/backup/restaurar', auth, (req, res) => {
+  const nome = String(req.body.arquivo || '');
+  if (!listarBackups().some(b => b.nome === nome)) return res.status(404).json({ erro: 'Cópia não encontrada na pasta de backup.' });
+  const dir = backupDir(), novo = BANCO + '.novo', carimbo = new Date().toLocaleString('sv-SE').replace(/\D/g, '-');
+  try {
+    fs.copyFileSync(path.join(dir, nome), novo); conferirBanco(novo);
+    copiarBanco(path.join(dir, `antes-de-restaurar-${carimbo}.db`));
+  } catch (e) {
+    fs.rmSync(novo, { force: true }); log('Falha ao restaurar:', e);
+    return res.status(500).json({ erro: 'Nada foi alterado. Falha ao restaurar: ' + e.message });
+  }
+  db.close();
+  try { fs.renameSync(novo, BANCO); } finally { abrirBanco(); }
+  db.exec('DELETE FROM sessoes'); setSession(res); // sessões antigas da cópia não podem voltar a valer
+  limparAntigos(dir, SEGURANCA, 5); statusCache.em = 0;
+  log('Banco restaurado de', nome); res.json(backupInfo());
+});
+const backupDiario = () => { if (cfg.ultimoBackup?.dia !== hoje()) try { fazerBackup(); } catch {} };
 backupDiario(); setInterval(backupDiario, 3600e3);
 
-app.listen(PORT, () => console.log(`Mapa AnyDesk em http://localhost:${PORT}`));
+// ---------- erros: detalhes só no log, nunca na resposta ----------
+app.use('/api', (_, res) => res.status(404).json({ erro: 'Recurso não encontrado.' }));
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  const status = err.status >= 400 && err.status < 500 ? err.status : 500;
+  if (status === 500) log(req.method, req.path, err);
+  res.status(status).json({ erro: status === 500 ? 'Erro interno. Tente novamente.' : 'Requisição inválida.' });
+});
+
+app.listen(PORT, () => {
+  log(`Mapa AnyDesk em http://localhost:${PORT}`);
+  if (codigoSetup) console.log(`Primeiro acesso: use o código ${codigoSetup}`);
+});
