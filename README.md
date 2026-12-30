@@ -36,8 +36,19 @@ O sistema usa HTTP: mantenha-o só na rede interna e não reutilize a senha dele
 
 - **Erros:** veja `data\servidor.log`.
 - **Esqueci a senha:** pare o servidor (passo 1 de **Atualizar**), apague as linhas `user`, `salt` e `hash` de `data\config.json` e execute o instalador. O novo código fica em `data\codigo-primeiro-acesso.txt`.
-- **"Sem resposta na rede":** o servidor não recebeu resposta ao ping. A máquina pode estar desligada ou com o ping bloqueado no firewall.
+- **Impressora "Não informa níveis":** ative o SNMP na página dela, com a comunidade `public` (somente leitura). Alguns modelos não informam tudo.
+- **Impressora "sem resposta":** ela não respondeu a duas tentativas de ping. Pode estar desligada, sem rede ou com o ping bloqueado. Cada impressora é verificada a cada 5 minutos, e metade delas a cada 2,5.
 
 ## Desenvolvimento
 
 `npm start` inicia o sistema e `npm test` executa os testes em um banco temporário.
+
+## Indicadores de impressão
+
+- O servidor lê o contador de páginas de cada impressora a cada 5 minutos e guarda, no mesmo banco (`data\mapa.db`), quanto cada uma imprimiu por dia. O backup diário já inclui esse histórico.
+- A contagem começa na primeira leitura. A semana vai de segunda a domingo.
+- Cada setor é comparado com a própria média: as 4 semanas ou os 3 meses anteriores, nos mesmos dias já fechados. É preciso ter pelo menos um período anterior completo.
+- As páginas contam para o setor onde a impressora está cadastrada. Cópias feitas na impressora também contam.
+- Se o servidor ficar parado, as páginas são divididas entre os dias sem leitura.
+- **Anomalias:** dia com mais que o dobro do normal e pelo menos 100 páginas a mais (após 7 dias de histórico); muitas páginas em uma hora (acima de 300 no início, depois 4 vezes o normal e no mínimo 150); toner ou cilindro que cai 15 pontos ou mais em 24 horas, acima do costume.
+- Excluir uma impressora mantém o que ela imprimiu no total do setor. Excluir um setor apaga o histórico dele.

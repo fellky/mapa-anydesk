@@ -5,6 +5,8 @@ const crypto = require('crypto');
 const fs = require('fs');
 const net = require('net');
 const path = require('path');
+const { lerImpressora } = require('./snmp-impressora');
+const ind = require('./indicadores');
 
 const PORT = Number(process.argv[2] || process.env.PORT) || 3030;
 const DATA = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.join(__dirname, 'data');
@@ -41,7 +43,8 @@ let db;
 function abrirBanco() {
   db = new DatabaseSync(BANCO);
   db.exec('PRAGMA foreign_keys = ON');
-  db.exec(`
+  const semLigacoes = !db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'maquina_impressoras'").get();
+  db.exec(`BEGIN;
 CREATE TABLE IF NOT EXISTS setores (
   id INTEGER PRIMARY KEY, nome TEXT NOT NULL UNIQUE);
 CREATE TABLE IF NOT EXISTS impressoras (
@@ -59,15 +62,20 @@ CREATE TABLE IF NOT EXISTS maquinas (
   referencia TEXT NOT NULL DEFAULT '',
   anydesk_id TEXT NOT NULL DEFAULT '',
   hostname TEXT NOT NULL DEFAULT '',
-  ip TEXT NOT NULL DEFAULT '',
   obs TEXT NOT NULL DEFAULT '',
-  impressora_id INTEGER REFERENCES impressoras(id) ON DELETE SET NULL,
   atualizado_em TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS maquina_impressoras (
+  maquina_id INTEGER NOT NULL REFERENCES maquinas(id) ON DELETE CASCADE,
+  impressora_id INTEGER NOT NULL REFERENCES impressoras(id) ON DELETE CASCADE,
+  PRIMARY KEY (maquina_id, impressora_id)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS sessoes (hash TEXT PRIMARY KEY, expira INTEGER NOT NULL);
-`);
+${ind.SQL}`);
   // bancos criados antes: 'posicao' virou 'referencia' (colunas antigas sem uso ficam no arquivo, sem problema)
   try { db.exec('ALTER TABLE maquinas RENAME COLUMN posicao TO referencia'); } catch {}
-  try { db.exec('ALTER TABLE maquinas ADD COLUMN impressora_id INTEGER REFERENCES impressoras(id) ON DELETE SET NULL'); } catch {}
+  // antes cada máquina tinha uma só impressora, em maquinas.impressora_id
+  if (semLigacoes && db.prepare("SELECT 1 FROM pragma_table_info('maquinas') WHERE name = 'impressora_id'").get())
+    db.exec('INSERT INTO maquina_impressoras SELECT id, impressora_id FROM maquinas WHERE impressora_id IS NOT NULL');
+  db.exec('COMMIT'); // tudo ou nada: uma falha no meio não perde as ligações antigas
 }
 abrirBanco();
 
@@ -173,7 +181,7 @@ app.put('/api/setores/:id', auth, (req, res) => {
 app.delete('/api/setores/:id', auth, (req, res) => {
   const { n } = db.prepare('SELECT (SELECT COUNT(*) FROM maquinas WHERE setor_id = @id) + (SELECT COUNT(*) FROM impressoras WHERE setor_id = @id) AS n').get({ id: req.params.id });
   if (n) return res.status(409).json({ erro: 'Este setor ainda tem máquinas ou impressoras. Mova ou exclua esses itens primeiro.' });
-  db.prepare('DELETE FROM setores WHERE id = ?').run(req.params.id); res.json({ ok: true });
+  transacao(() => { db.prepare('DELETE FROM setores WHERE id = ?').run(req.params.id); ind.excluirSetor(db, Number(req.params.id)); }); res.json({ ok: true });
 });
 
 // ---------- máquinas e impressoras ----------
@@ -184,13 +192,16 @@ const validaComum = (d, antes) => !existe('setores', d.setor_id) ? 'Escolha o se
 
 const TIPOS = {
   maquinas: {
-    campos: ['setor_id', 'nome', 'referencia', 'anydesk_id', 'hostname', 'ip', 'obs', 'impressora_id'],
-    lista: `SELECT m.*, s.nome AS setor_nome, i.nome AS impressora_nome FROM maquinas m JOIN setores s ON s.id = m.setor_id LEFT JOIN impressoras i ON i.id = m.impressora_id`,
+    campos: ['setor_id', 'nome', 'referencia', 'anydesk_id', 'hostname', 'obs'],
+    ligacao: { campo: 'impressoras', eu: 'maquina_id', outro: 'impressora_id', erro: 'Uma das impressoras escolhidas não existe mais.' },
+    lista: `SELECT m.id, m.setor_id, m.nome, m.referencia, m.anydesk_id, m.hostname, m.obs, s.nome AS setor_nome,
+      (SELECT json_group_array(i.id) FROM maquina_impressoras l JOIN impressoras i ON i.id = l.impressora_id WHERE l.maquina_id = m.id) AS impressoras,
+      (SELECT group_concat(nome, ', ') FROM (SELECT i.nome FROM maquina_impressoras l JOIN impressoras i ON i.id = l.impressora_id WHERE l.maquina_id = m.id ORDER BY i.nome COLLATE NOCASE)) AS impressora_nome
+      FROM maquinas m JOIN setores s ON s.id = m.setor_id`,
     extra: ', atualizado_em=CURRENT_TIMESTAMP',
-    limpar: d => { d.anydesk_id = d.anydesk_id.replace(/[\s.-]/g, ''); d.impressora_id = Number(d.impressora_id) || null; },
+    limpar: d => { d.anydesk_id = d.anydesk_id.replace(/[\s.-]/g, ''); },
     valida(d, antes) {
       if (!d.nome) return 'Informe o nome do PC (ex.: PC1).';
-      if (d.impressora_id && !existe('impressoras', d.impressora_id)) return 'A impressora escolhida não existe mais.';
       if (d.anydesk_id && d.anydesk_id !== antes?.anydesk_id) {
         if (!/^\d{9,10}$/.test(d.anydesk_id)) return 'O ID do AnyDesk deve ter 9 ou 10 números.';
         const dup = db.prepare('SELECT m.nome, s.nome AS setor FROM maquinas m JOIN setores s ON s.id = m.setor_id WHERE m.anydesk_id = ? AND m.id <> ?').get(d.anydesk_id, antes?.id ?? 0);
@@ -198,14 +209,17 @@ const TIPOS = {
       }
       return null;
     },
-    csv: [['Setor', 'setor_nome'], ['PC', 'nome'], ['ID AnyDesk', 'anydesk_id'], ['Hostname', 'hostname'], ['IP', 'ip'], ['Referência', 'referencia'], ['Impressora', 'impressora_nome'], ['Observações', 'obs']],
+    csv: [['Setor', 'setor_nome'], ['PC', 'nome'], ['ID AnyDesk', 'anydesk_id'], ['Hostname', 'hostname'], ['Referência', 'referencia'], ['Impressoras', 'impressora_nome'], ['Observações', 'obs']],
   },
   impressoras: {
     campos: ['setor_id', 'nome', 'modelo', 'ip', 'referencia', 'obs'],
+    ligacao: { campo: 'maquinas', eu: 'impressora_id', outro: 'maquina_id', erro: 'Um dos PCs escolhidos não existe mais.' },
     lista: `SELECT i.*, s.nome AS setor_nome FROM impressoras i JOIN setores s ON s.id = i.setor_id`,
     extra: '',
     limpar() {},
     valida: d => d.nome ? null : 'Informe o nome da impressora.',
+    depois: d => { if (net.isIP(d.ip)) verificar(d.ip).catch(e => log(e)); }, // IP novo não espera a próxima rodada
+    aoExcluir: id => ind.excluirImpressora(db, id),
     csv: [['Setor', 'setor_nome'], ['Impressora', 'nome'], ['Modelo', 'modelo'], ['IP', 'ip'], ['Referência', 'referencia'], ['Observações', 'obs']],
   },
 };
@@ -214,24 +228,45 @@ const TIPOS = {
 const celula = v => { let s = String(v ?? ''); if (/^[=+\-@\t\r]/.test(s)) s = "'" + s; return `"${s.replace(/"/g, '""')}"`; };
 const ordem = new Intl.Collator('pt', { numeric: true, sensitivity: 'base' });
 
+const transacao = f => { db.exec('BEGIN'); try { const r = f(); db.exec('COMMIT'); return r; } catch (e) { db.exec('ROLLBACK'); throw e; } };
+
 for (const [tipo, T] of Object.entries(TIPOS)) {
+  const L = T.ligacao;
   const ler = (req, antes) => {
     const d = Object.fromEntries(T.campos.map(k => [k, String(req.body[k] ?? '').trim()]));
     d.setor_id = Number(d.setor_id) || 0; T.limpar(d);
-    return { d, erro: validaComum(d, antes) || T.valida(d, antes) };
+    // sem a lista na requisição, as ligações atuais ficam como estão
+    const ids = Array.isArray(req.body[L.campo]) ? [...new Set(req.body[L.campo].map(Number))] : null;
+    return { d, ids, erro: validaComum(d, antes) || T.valida(d, antes) || (ids?.some(id => !Number.isInteger(id) || !existe(L.campo, id)) ? L.erro : null) };
   };
-  app.get(`/api/${tipo}`, auth, (_, res) => res.json(db.prepare(T.lista).all()));
+  const ligar = (id, ids) => {
+    if (!ids) return;
+    db.prepare(`DELETE FROM maquina_impressoras WHERE ${L.eu} = ?`).run(id);
+    const ins = db.prepare(`INSERT INTO maquina_impressoras (${L.eu}, ${L.outro}) VALUES (?, ?)`);
+    for (const o of ids) ins.run(id, o);
+  };
+  app.get(`/api/${tipo}`, auth, (_, res) => res.json(db.prepare(T.lista).all().map(x => x.impressoras ? { ...x, impressoras: JSON.parse(x.impressoras) } : x)));
   app.post(`/api/${tipo}`, auth, (req, res) => {
-    const { d, erro } = ler(req); if (erro) return res.status(400).json({ erro });
-    res.json({ id: db.prepare(`INSERT INTO ${tipo} (${T.campos}) VALUES (${T.campos.map(k => '@' + k)})`).run(d).lastInsertRowid });
+    const { d, ids, erro } = ler(req); if (erro) return res.status(400).json({ erro });
+    const novoId = transacao(() => {
+      const id = db.prepare(`INSERT INTO ${tipo} (${T.campos}) VALUES (${T.campos.map(k => '@' + k)})`).run(d).lastInsertRowid;
+      ligar(id, ids); return id;
+    });
+    T.depois?.(d); res.json({ id: novoId });
   });
   app.put(`/api/${tipo}/:id`, auth, (req, res) => {
     const antes = db.prepare(`SELECT * FROM ${tipo} WHERE id = ?`).get(req.params.id); if (!antes) return naoAchou(res);
-    const { d, erro } = ler(req, antes); if (erro) return res.status(400).json({ erro });
-    db.prepare(`UPDATE ${tipo} SET ${T.campos.map(k => `${k}=@${k}`)}${T.extra} WHERE id=@id`).run({ ...d, id: antes.id });
+    const { d, ids, erro } = ler(req, antes); if (erro) return res.status(400).json({ erro });
+    transacao(() => {
+      db.prepare(`UPDATE ${tipo} SET ${T.campos.map(k => `${k}=@${k}`)}${T.extra} WHERE id=@id`).run({ ...d, id: antes.id });
+      ligar(antes.id, ids);
+    });
+    if (d.ip !== antes.ip) T.depois?.(d);
     res.json({ ok: true });
   });
-  app.delete(`/api/${tipo}/:id`, auth, (req, res) => { db.prepare(`DELETE FROM ${tipo} WHERE id = ?`).run(req.params.id); res.json({ ok: true }); });
+  app.delete(`/api/${tipo}/:id`, auth, (req, res) => {
+    transacao(() => { if (db.prepare(`DELETE FROM ${tipo} WHERE id = ?`).run(req.params.id).changes) T.aoExcluir?.(Number(req.params.id)); }); res.json({ ok: true });
+  });
   app.get(`/api/exportar/${tipo}`, auth, (_, res) => {
     const linhas = db.prepare(T.lista).all().sort((a, b) => ordem.compare(a.setor_nome, b.setor_nome) || ordem.compare(a.nome, b.nome));
     res.attachment(`${tipo}-${hoje()}.csv`).type('text/csv; charset=utf-8')
@@ -239,23 +274,50 @@ for (const [tipo, T] of Object.entries(TIPOS)) {
   });
 }
 
-// ---------- status na rede (ping feito pelo servidor) ----------
+// ---------- monitoramento das impressoras (ping e SNMP feitos pelo servidor) ----------
+// Cada impressora é verificada a cada 5 minutos, em duas metades que se alternam a cada 2,5, uma por vez.
+const CICLO = 5 * 60e3;
 const WIN = process.platform === 'win32';
-const ping = ip => new Promise(ok => execFile('ping', WIN ? ['-n', '1', '-w', '1000', ip] : ['-c', '1', '-W', '1', ip],
-  // o ping do Windows devolve sucesso até para "host inacessível"; só a resposta de verdade traz TTL
+// o ping do Windows devolve sucesso até para "host inacessível"; só a resposta de verdade traz TTL
+const pingar = ip => new Promise(ok => execFile('ping', WIN ? ['-n', '1', '-w', '1000', ip] : ['-c', '1', '-W', '1', ip],
   { windowsHide: true, timeout: 5000 }, (e, saida) => ok(!e && (!WIN || net.isIPv6(ip) || /TTL=/i.test(saida)))));
-let statusCache = { em: 0, ips: {} }, statusAndamento = null;
-async function verificarStatus() {
-  const fila = [...new Set(db.prepare('SELECT ip FROM maquinas UNION SELECT ip FROM impressoras').all().map(x => x.ip))].filter(ip => net.isIP(ip));
-  const ips = {};
-  await Promise.all(Array.from({ length: 24 }, async () => { for (let ip; (ip = fila.pop());) ips[ip] = await ping(ip); }));
-  return statusCache = { em: Date.now(), ips };
+const statusIps = new Map(); // ip -> { ok, em, info, infoEm }
+async function verificar(ip) {
+  const ok = await pingar(ip) || await pingar(ip); // tenta de novo antes de dar como sem resposta
+  const info = ok ? await lerImpressora(ip) : null, em = Date.now(), antes = statusIps.get(ip);
+  statusIps.set(ip, info ? { ok, em, info, infoEm: em } : { ok, em, info: antes?.info || null, infoEm: antes?.infoEm }); // sem leitura nova, mantém a última
+  const imp = info && db.prepare('SELECT id, setor_id, ip FROM impressoras WHERE ip = ? ORDER BY id').get(ip);
+  if (imp) try { transacao(() => ind.registrar(db, imp, info, em)); } catch (e) { log('Falha ao registrar impressões:', e); }
 }
-app.get('/api/status', auth, (_, res, next) => {
-  if (Date.now() - statusCache.em < 30e3) return res.json(statusCache.ips);
-  statusAndamento ??= verificarStatus().finally(() => { statusAndamento = null; });
-  statusAndamento.then(s => res.json(s.ips), next);
+const ipsImpressoras = () => [...new Set(db.prepare("SELECT ip FROM impressoras WHERE ip <> '' ORDER BY id").all().map(x => x.ip))].filter(ip => net.isIP(ip));
+
+let metade = 0, verificando = false;
+async function monitorar(filtro) {
+  if (verificando) return; // a rodada anterior ainda não terminou
+  verificando = true;
+  try {
+    const ips = ipsImpressoras();
+    for (const ip of statusIps.keys()) if (!ips.includes(ip)) statusIps.delete(ip);
+    for (const ip of ips.filter(filtro)) await verificar(ip);
+  } catch (e) { log('Falha ao verificar impressoras:', e); } finally { verificando = false; }
+}
+monitorar(() => true); // ao iniciar, verifica todas para já mostrar o estado
+setInterval(() => { const m = metade; metade = 1 - metade; monitorar((_, i) => i % 2 === m); }, CICLO / 2);
+app.get('/api/status', auth, (_, res) => res.json(Object.fromEntries(statusIps)));
+
+// ---------- indicadores de impressão ----------
+const pedido = q => ({ periodo: q.periodo === 'mes' ? 'mes' : 'semana', setor: Number(q.setor) || null,
+  dia: /^20\d\d-\d\d-\d\d$/.test(q.dia || '') && !isNaN(Date.parse(q.dia)) ? q.dia : undefined });
+app.get('/api/indicadores', auth, (req, res) => res.json(ind.resumo(db, pedido(req.query))));
+app.get('/api/exportar/indicadores', auth, (req, res) => {
+  const p = pedido(req.query), r = ind.resumo(db, p), num = v => v == null ? '' : String(Math.round(v * 10) / 10).replace('.', ',');
+  const linhas = [['Setor', 'Início', 'Fim', 'Páginas', 'Páginas por dia', 'Páginas nos dias comparados', 'Média do setor nos mesmos dias', 'Diferença %', 'PCs', 'Páginas por PC'].map(celula),
+    ...r.setores.filter(s => !p.setor || s.id === p.setor).map(s => [celula(s.nome), celula(r.ini), celula(r.fim), ...[s.paginas, s.porDia, s.media == null ? null : s.comparado, s.media, s.variacao, s.pcs, s.porPc].map(num)])];
+  res.attachment(`indicadores-${p.periodo}-${r.ini}.csv`).type('text/csv; charset=utf-8').send('\uFEFF' + linhas.map(l => l.join(';')).join('\r\n'));
 });
+app.get('/api/anomalias', auth, (_, res) => res.json(db.prepare(`SELECT a.*, i.nome AS impressora_nome, s.nome AS setor_nome FROM anomalias a
+  JOIN impressoras i ON i.id = a.impressora_id JOIN setores s ON s.id = a.setor_id WHERE a.dia >= ? AND NOT a.visto ORDER BY a.em DESC`).all(ind.somar(hoje(), -30))));
+app.put('/api/anomalias/:id/visto', auth, (req, res) => { db.prepare('UPDATE anomalias SET visto = 1 WHERE id = ?').run(req.params.id); res.json({ ok: true }); });
 
 // ---------- backup ----------
 const MANTER = 30;
@@ -332,7 +394,7 @@ app.post('/api/backup/restaurar', auth, (req, res) => {
   db.close();
   try { fs.renameSync(novo, BANCO); } finally { abrirBanco(); }
   db.exec('DELETE FROM sessoes'); setSession(res); // sessões antigas da cópia não podem voltar a valer
-  limparAntigos(dir, SEGURANCA, 5); statusCache.em = 0;
+  limparAntigos(dir, SEGURANCA, 5);
   log('Banco restaurado de', nome); res.json(backupInfo());
 });
 const backupDiario = () => { if (cfg.ultimoBackup?.dia !== hoje()) try { fazerBackup(); } catch {} };

@@ -26,7 +26,7 @@ if (Get-ScheduledTask -TaskName $nome -ErrorAction SilentlyContinue) {
 }
 if (Get-NetTCPConnection -LocalPort $Porta -State Listen -ErrorAction SilentlyContinue) { throw "A porta $Porta ja esta em uso por outro programa." }
 
-if (-not (Test-Path "$raiz\node_modules\express")) {
+if (@('express', 'alpinejs', 'net-snmp') | Where-Object { -not (Test-Path "$raiz\node_modules\$_") }) {
   Push-Location $raiz
   try { & npm.cmd ci --omit=dev; Confirm-Exit 'instalar as dependencias' } finally { Pop-Location }
 }
