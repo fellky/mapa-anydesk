@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS impressoras (
   nome TEXT NOT NULL,
   modelo TEXT NOT NULL DEFAULT '',
   ip TEXT NOT NULL DEFAULT '',
+  usb INTEGER NOT NULL DEFAULT 0,
   referencia TEXT NOT NULL DEFAULT '',
   obs TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS maquinas (
@@ -72,6 +73,7 @@ CREATE TABLE IF NOT EXISTS sessoes (hash TEXT PRIMARY KEY, expira INTEGER NOT NU
 ${ind.SQL}`);
   // bancos criados antes: 'posicao' virou 'referencia' (colunas antigas sem uso ficam no arquivo, sem problema)
   try { db.exec('ALTER TABLE maquinas RENAME COLUMN posicao TO referencia'); } catch {}
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('impressoras') WHERE name = 'usb'").get()) db.exec('ALTER TABLE impressoras ADD COLUMN usb INTEGER NOT NULL DEFAULT 0');
   // antes cada máquina tinha uma só impressora, em maquinas.impressora_id
   if (semLigacoes && db.prepare("SELECT 1 FROM pragma_table_info('maquinas') WHERE name = 'impressora_id'").get())
     db.exec('INSERT INTO maquina_impressoras SELECT id, impressora_id FROM maquinas WHERE impressora_id IS NOT NULL');
@@ -209,18 +211,27 @@ const TIPOS = {
       }
       return null;
     },
+    // impressora USB fica em um PC só
+    validaLigacao(d, ids, antes) {
+      const l = db.prepare(`SELECT i.nome, m.nome AS pc, s.nome AS setor FROM impressoras i JOIN maquina_impressoras l ON l.impressora_id = i.id
+        JOIN maquinas m ON m.id = l.maquina_id JOIN setores s ON s.id = m.setor_id WHERE i.id = ? AND i.usb AND m.id <> ?`);
+      for (const id of ids || []) { const x = l.get(id, antes?.id ?? 0); if (x) return `A impressora ${x.nome} é USB e já está ligada ao ${x.pc} (${x.setor}).`; }
+      return null;
+    },
     csv: [['Setor', 'setor_nome'], ['PC', 'nome'], ['ID AnyDesk', 'anydesk_id'], ['Hostname', 'hostname'], ['Referência', 'referencia'], ['Impressoras', 'impressora_nome'], ['Observações', 'obs']],
   },
   impressoras: {
-    campos: ['setor_id', 'nome', 'modelo', 'ip', 'referencia', 'obs'],
+    campos: ['setor_id', 'nome', 'modelo', 'ip', 'usb', 'referencia', 'obs'],
     ligacao: { campo: 'maquinas', eu: 'impressora_id', outro: 'maquina_id', erro: 'Um dos PCs escolhidos não existe mais.' },
-    lista: `SELECT i.*, s.nome AS setor_nome FROM impressoras i JOIN setores s ON s.id = i.setor_id`,
+    lista: `SELECT i.*, s.nome AS setor_nome, iif(i.usb, 'USB', 'Rede') AS conexao FROM impressoras i JOIN setores s ON s.id = i.setor_id`,
     extra: '',
-    limpar() {},
+    limpar: d => { d.usb = d.usb === '1' || d.usb === 'true' ? 1 : 0; if (d.usb) d.ip = ''; },
     valida: d => d.nome ? null : 'Informe o nome da impressora.',
+    validaLigacao: (d, ids, antes) => d.usb && (ids ? ids.length : antes ? db.prepare('SELECT COUNT(*) AS n FROM maquina_impressoras WHERE impressora_id = ?').get(antes.id).n : 0) > 1
+      ? 'Uma impressora USB fica ligada a um PC só.' : null,
     depois: d => { if (net.isIP(d.ip)) verificar(d.ip).catch(e => log(e)); }, // IP novo não espera a próxima rodada
     aoExcluir: id => ind.excluirImpressora(db, id),
-    csv: [['Setor', 'setor_nome'], ['Impressora', 'nome'], ['Modelo', 'modelo'], ['IP', 'ip'], ['Referência', 'referencia'], ['Observações', 'obs']],
+    csv: [['Setor', 'setor_nome'], ['Impressora', 'nome'], ['Modelo', 'modelo'], ['Conexão', 'conexao'], ['IP', 'ip'], ['Referência', 'referencia'], ['Observações', 'obs']],
   },
 };
 
@@ -237,7 +248,7 @@ for (const [tipo, T] of Object.entries(TIPOS)) {
     d.setor_id = Number(d.setor_id) || 0; T.limpar(d);
     // sem a lista na requisição, as ligações atuais ficam como estão
     const ids = Array.isArray(req.body[L.campo]) ? [...new Set(req.body[L.campo].map(Number))] : null;
-    return { d, ids, erro: validaComum(d, antes) || T.valida(d, antes) || (ids?.some(id => !Number.isInteger(id) || !existe(L.campo, id)) ? L.erro : null) };
+    return { d, ids, erro: validaComum(d, antes) || T.valida(d, antes) || (ids?.some(id => !Number.isInteger(id) || !existe(L.campo, id)) ? L.erro : null) || T.validaLigacao(d, ids, antes) };
   };
   const ligar = (id, ids) => {
     if (!ids) return;

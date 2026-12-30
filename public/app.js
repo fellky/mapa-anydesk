@@ -3,7 +3,7 @@ const norm=s=>String(s??'').normalize('NFD').replace(/\p{M}/gu,'').toLowerCase()
 const comparar=new Intl.Collator('pt',{numeric:true,sensitivity:'base'}).compare;
 const CAMPOS={
   maquinas:['setor_nome','nome','referencia','anydesk_id','hostname','obs','impressora_nome'],
-  impressoras:['setor_nome','nome','modelo','ip','referencia','obs']
+  impressoras:['setor_nome','nome','modelo','ip','conexao','referencia','obs']
 };
 // últimos PCs acessados: só os números do cadastro, guardados neste navegador
 function lerRecentes(){try{const l=JSON.parse(localStorage.getItem('recentes'));return Array.isArray(l)?l:[]}catch{return[]}}
@@ -104,7 +104,8 @@ function app(){return{
     const ord=l=>l.filter(x=>this.no(x)).sort((a,b)=>comparar(a.setor_nome,b.setor_nome)||comparar(a.nome,b.nome));
     return[{k:'id',t:'PCs sem ID do AnyDesk',l:ord(this.maquinas.filter(m=>!m.anydesk_id))},
       {k:'imp',t:'PCs sem impressora ligada',l:ord(this.maquinas.filter(m=>!m.impressoras.length))},
-      {k:'ip',t:'Impressoras sem IP, que não são monitoradas',l:ord(this.impressoras.filter(i=>!i.ip))}].filter(g=>g.l.length);
+      {k:'ip',t:'Impressoras de rede sem IP, que não são monitoradas',l:ord(this.impressoras.filter(i=>!i.ip&&!i.usb))},
+      {k:'usb',t:'Impressoras USB sem PC ligado',l:ord(this.impressoras.filter(i=>i.usb&&!this.pcsDa(i.id).length))}].filter(g=>g.l.length);
   },
   get anomVis(){return this.anom.filter(a=>this.no(a))},
   get setoresFora(){return(this.pn?.semana.setores||[]).filter(s=>s.fora&&(!this.setorSel||s.id===this.setorSel))},
@@ -149,13 +150,15 @@ function app(){return{
   // opções dos formulários: primeiro as do mesmo setor
   opcoes(tipo,setor){
     const q=norm(this.filtroLig).trim();
-    return this[tipo].filter(x=>!q||norm(x.nome+' '+x.setor_nome).includes(q))
+    // impressora USB que já está em outro PC não pode ser escolhida
+    return this[tipo].filter(x=>!(tipo==='impressoras'&&x.usb&&this.pcsDa(x.id).some(m=>m.id!==this.mq?.id))).filter(x=>!q||norm(x.nome+' '+x.setor_nome).includes(q))
       .sort((a,b)=>(a.setor_id!==setor)-(b.setor_id!==setor)||comparar(a.setor_nome,b.setor_nome)||comparar(a.nome,b.nome));
   },
+  marcarPc(id){if(this.im.usb)this.im.maquinas=this.im.maquinas.includes(id)?[]:[id];else this.marcar(this.im.maquinas,id)},
   marcar(lista,id){const i=lista.indexOf(id);i<0?lista.push(id):lista.splice(i,1)},
 
   // impressoras
-  editarImpressora(i){this.erroIm=this.filtroLig='';this.im=i?{...i,maquinas:this.pcsDa(i.id).map(m=>m.id)}:{maquinas:[],setor_id:this.setorSel||this.setores[0]?.id,nome:'',modelo:'',ip:'',referencia:'',obs:''}},
+  editarImpressora(i){this.erroIm=this.filtroLig='';this.im=i?{...i,maquinas:this.pcsDa(i.id).map(m=>m.id)}:{maquinas:[],setor_id:this.setorSel||this.setores[0]?.id,nome:'',modelo:'',ip:'',usb:0,referencia:'',obs:''}},
   async salvarImpressora(){
     try{this.im.id?await this.api('PUT','impressoras/'+this.im.id,this.im):await this.api('POST','impressoras',this.im);this.im=null;await this.carregar();this.aviso('Salvo');setTimeout(()=>this.verRede(),4000)}
     catch(e){this.erroIm=e.message}
@@ -179,8 +182,9 @@ function app(){return{
     const doSetor=new Set(this.impressoras.filter(visivel).map(i=>i.id)),usadas=new Set(this.maquinas.filter(visivel).flatMap(m=>m.impressoras));
     const pcs=this.maquinas.filter(m=>visivel(m)||m.impressoras.some(i=>doSetor.has(i))).sort(porNome);
     for(const m of pcs){bloco(m.setor_id,m.setor_nome).itens.push({id:'p'+m.id,tipo:'p',label:m.nome,rede:''});for(const i of m.impressoras)ligacoes.push(['p'+m.id,'i'+i])}
+    const comPc=new Set(pcs.flatMap(m=>m.impressoras));
     // e as impressoras de outros setores que ele usa
-    for(const i of [...this.impressoras].sort(porNome))if(visivel(i)||usadas.has(i.id))bloco(i.setor_id,i.setor_nome).itens.push({id:'i'+i.id,tipo:'i',label:i.nome,rede:this.avisos(i.ip).length?'aviso':this.noAr(i.ip)});
+    for(const i of [...this.impressoras].sort(porNome))if(visivel(i)||usadas.has(i.id))bloco(i.setor_id,i.setor_nome).itens.push({id:'i'+i.id,tipo:'i',label:i.nome,solta:!!i.usb&&comPc.has(i.id),rede:this.avisos(i.ip).length?'aviso':this.noAr(i.ip)});
     _grafo.set({grupos:[...grupos.values()],ligacoes});
     if(this.noSel&&!_grafo.tem(this.noSel))this.noSel=null;
     _grafo.select(this.noSel);this.destacarMapa();
@@ -205,7 +209,7 @@ function app(){return{
     if(n[0]==='i'){
       const i=this.impressoras.find(x=>x.id===id);if(!i)return null;
       return{titulo:i.nome,subtitulo:'Impressora · '+i.setor_nome,pagina:this.pagina(i.ip),ip:i.ip,
-        campos:[['Modelo',i.modelo],['IP',i.ip],['Referência',i.referencia],['Observações',i.obs]].filter(c=>c[1]).map(([k,v])=>({k,v})),
+        campos:[['Modelo',i.modelo],['Conexão',i.usb?'USB, direto no PC':'Rede'],['IP',i.ip],['Referência',i.referencia],['Observações',i.obs]].filter(c=>c[1]).map(([k,v])=>({k,v})),
         ligTitulo:'PCs que usam',ligacoes:this.pcsDa(id).map(m=>({id:'p'+m.id,texto:m.nome+' ('+m.setor_nome+')'})),
         editar:()=>this.editarImpressora(i)};
     }

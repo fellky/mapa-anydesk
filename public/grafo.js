@@ -58,6 +58,14 @@ window.Grafo = function (tela, onSelect) {
   }
   const bola = (x, y, r) => { ctx.beginPath(); ctx.arc(x, y, r, 0, 7); };
 
+  // do PC para a impressora: pontos pequenos e lentos, que andam mesmo com as animações do Windows desligadas
+  function sentido(l, t, on, vis) {
+    const dx = l.b.x - l.a.x, dy = l.b.y - l.a.y, d = Math.hypot(dx, dy) || 1;
+    ctx.setLineDash([]); ctx.fillStyle = l.cor; ctx.globalAlpha = (on ? 1 : ativo() || achados ? 0.5 : 0.85) * vis;
+    const n = Math.max(1, Math.round(d / 80)), q0 = (t * 0.032 / d + l.fase) % 1; // mesma velocidade em linhas curtas e longas
+    for (let i = 0; i < n; i++) { const q = (q0 + i / n) % 1; bola(l.a.x + dx * q, l.a.y + dy * q, on ? 2.4 : 1.8); ctx.fill(); }
+  }
+
   const fonte = (n, px) => n.tipo === 's' ? `${px}px Georgia, serif` : `${px}px system-ui, "Segoe UI", sans-serif`;
   const medidaNome = n => ({
     px: (n.tipo === 's' ? Math.min(21, Math.max(14, 16 * v.k)) : Math.min(15, Math.max(11, 11.5 * v.k))) / v.k,
@@ -84,13 +92,12 @@ window.Grafo = function (tela, onSelect) {
     for (const l of links) {
       const on = !!a && (l.a.id === a || l.b.id === a), vis = Math.min(l.a.vis, l.b.vis);
       ctx.globalAlpha = on ? 0.9 : (a || achados ? 0.35 : 0.42) * vis; ctx.strokeStyle = on ? l.cor : '#8a877d'; ctx.lineWidth = (on ? 1.8 : 1) / Math.sqrt(k);
+      ctx.setLineDash([]);
+      if (l.tipo === 'fica') { ctx.setLineDash([2, 4]); ctx.lineWidth *= 1.7; ctx.globalAlpha = Math.min(1, ctx.globalAlpha * 1.9); } // pontilhada: a impressora fica neste setor
       ctx.beginPath(); ctx.moveTo(l.a.x, l.a.y); ctx.lineTo(l.b.x, l.b.y); ctx.stroke();
-      if (on && !parado) { // pontos saindo do item em foco
-        const [de, para] = l.a.id === a ? [l.a, l.b] : [l.b, l.a], q = (t / 1500 + l.fase) % 1;
-        const x = de.x + (para.x - de.x) * q, y = de.y + (para.y - de.y) * q;
-        ctx.globalAlpha = Math.sin(q * Math.PI); ctx.fillStyle = l.cor; bola(x, y, 2.2); ctx.fill();
-      }
+      if (l.tipo === 'imprime') sentido(l, t, on, vis);
     }
+    ctx.setLineDash([]);
 
     for (const n of nos) {
       const r = n.r * (1 + 0.22 * n.foco);
@@ -117,14 +124,14 @@ window.Grafo = function (tela, onSelect) {
     ctx.globalAlpha = 1;
   }
 
-  // ---------- animação: só roda enquanto algo se move, para não gastar o computador à toa ----------
+  // ---------- animação: 60 quadros por segundo enquanto o mapa se mexe, 30 quando só os pontos andam e zero sem nada em movimento ----------
   function quadro(t) {
     if (!tela.isConnected) { rodando = false; return; }
     resto = Math.min(50, resto + (antes ? t - antes : 17)); antes = t;
     while (resto >= 16) { if (alfa > 0.004 || arrasto?.andou) passo(); resto -= 16; }
     if (!mexeu && !arrasto) enquadrar();
 
-    let vivo = alfa > 0.004 || !!arrasto || (!parado && !!ativo());
+    let vivo = alfa > 0.004 || !!arrasto;
     const s = parado ? 1 : 0.14;
     for (const c of ['x', 'y', 'k']) { const d = alvo[c] - v[c]; v[c] += d * s; if (Math.abs(d) > (c === 'k' ? 0.0005 : 0.2)) vivo = true; }
     const vivos = vivosAgora(), a = ativo(); escolherNomes(vivos);
@@ -133,7 +140,9 @@ window.Grafo = function (tela, onSelect) {
       n.vis += dv * s; n.foco += df * s; n.txt += dt * s; if (Math.abs(dt) > 0.01 || Math.abs(dv) > 0.01 || Math.abs(df) > 0.01) vivo = true;
     }
     desenhar(t);
-    if (vivo) requestAnimationFrame(quadro); else { rodando = false; antes = 0; }
+    if (vivo) requestAnimationFrame(quadro);
+    else if (links.some(l => l.tipo === 'imprime')) setTimeout(() => requestAnimationFrame(quadro), 25);
+    else { rodando = false; antes = 0; }
   }
   const acordar = () => { if (!rodando) { rodando = true; antes = 0; requestAnimationFrame(quadro); } };
 
@@ -186,7 +195,7 @@ window.Grafo = function (tela, onSelect) {
 
   return {
     tela,
-    // grupos: [{id, label, itens: [{id, tipo: 'p'|'i', label, rede}]}]; ligacoes: [[idPc, idImpressora]]
+    // grupos: [{id, label, itens: [{id, tipo: 'p'|'i', label, rede, solta}]}]; ligacoes: [[idPc, idImpressora]]
     set({ grupos, ligacoes }) {
       const velhos = mapa, novo = nos.length === 0;
       W = tela.clientWidth || W; H = tela.clientHeight || H;
@@ -197,7 +206,7 @@ window.Grafo = function (tela, onSelect) {
         if (arrasto?.no === o && o) arrasto.no = n;
         mapa.set(n.id, n); nos.push(n); return n;
       };
-      const liga = (a, b, len, forca, cor) => links.push({ a, b, len, forca, cor, fase: Math.random() });
+      const liga = (a, b, len, forca, cor, tipo) => links.push({ a, b, len, forca, cor, tipo, fase: Math.random() });
       grupos.forEach((g, i) => {
         // cada setor nasce em um ponto do círculo e seus itens se abrem a partir dele
         const q = g.itens.length, ang = i / grupos.length * 2 * Math.PI, dist = grupos.length > 1 ? 70 * Math.sqrt(grupos.length) + 60 : 0;
@@ -207,12 +216,12 @@ window.Grafo = function (tela, onSelect) {
         g.itens.forEach((it, j) => {
           const t = j * 2.4, imp = it.tipo === 'i', d = 14 + 4 * Math.sqrt(j);
           const n = no({ ...it, setor: g.id, cor: imp ? IMPRESSORA : cor, r: imp ? 9 : 7, esp: Math.min(imp ? 46 : 34, Math.max(19, it.label.length * 3)), carga: 15, massa: 1 }, s.x + Math.cos(t) * d, s.y + Math.sin(t) * d);
-          liga(s, n, imp ? 88 : 62 + Math.sqrt(q) * 7, 0.22, cor);
+          if (!it.solta) liga(s, n, imp ? 88 : 62 + Math.sqrt(q) * 7, 0.22, cor, imp ? 'fica' : ''); // USB se prende só ao PC
         });
       });
       for (const [a, b] of ligacoes) {
         const A = mapa.get(a), B = mapa.get(b); if (!A || !B) continue;
-        const perto = A.setor === B.setor; liga(A, B, perto ? 70 : 160, perto ? 0.05 : 0.006, IMPRESSORA);
+        const perto = A.setor === B.setor; B.solta ? liga(A, B, 46, 0.3, IMPRESSORA, 'imprime') : liga(A, B, perto ? 70 : 160, perto ? 0.05 : 0.006, IMPRESSORA, 'imprime');
       }
       const nova = nos.map(n => n.id).join() + '|' + links.map(l => l.a.id + l.b.id).join();
       if (nova !== chave) { // status novo não mexe na posição; só mudança de itens reorganiza

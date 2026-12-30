@@ -116,11 +116,13 @@ td{overflow-wrap:anywhere}
 .mapa{position:relative;height:calc(100vh - 170px);min-height:420px;border:1px solid var(--bd);border-radius:var(--r);overflow:hidden}
 .mapa-area{position:relative;height:100%;background:var(--bg2);min-width:0}
 .grafo{width:100%;height:100%;display:block;touch-action:none;cursor:grab}
-.legenda{position:absolute;left:12px;bottom:10px;display:flex;gap:14px;color:var(--mu);font-size:12.5px}
+.legenda{position:absolute;left:12px;bottom:10px;right:12px;display:flex;flex-wrap:wrap;gap:2px 14px;pointer-events:none;color:var(--mu);font-size:12.5px}
 .legenda i{display:inline-block;width:10px;height:10px;margin-right:6px;vertical-align:-1px}
 .legenda .s{width:13px;height:13px;border-radius:50%;background:var(--ac);vertical-align:-2px}
 .legenda .p{width:8px;height:8px;border-radius:50%;background:var(--ac);vertical-align:0}
 .legenda .q{border-radius:50%;border:2.5px solid #8fb4d0}
+.legenda .tr{width:20px;height:0;border-top:2px dotted var(--mu);vertical-align:4px}
+.legenda .fl{width:20px;height:5px;border-radius:0;background:radial-gradient(circle at 13px 50%,#8fb4d0 2.4px,transparent 2.8px),linear-gradient(var(--mu),var(--mu)) 0 50%/100% 1px no-repeat;vertical-align:2px}
 .vazio-mapa{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;padding:0;pointer-events:none}
 .painel{position:absolute;top:0;right:0;bottom:0;width:300px;border-left:1px solid var(--bd);background:var(--sf);padding:18px;overflow:auto}
 .painel h2{font-size:20px}

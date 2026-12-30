@@ -96,6 +96,17 @@ test('impressora com IP novo é verificada na hora', async () => {
   let st; for (let i = 0; i < 40 && !st; i++) { await new Promise(r => setTimeout(r, 100)); st = (await api('GET', 'status')).d['127.0.0.1']; }
   assert.equal(st.ok, true); assert.ok(Date.now() - st.em < 10e3);
 });
+test('impressora USB fica em um PC só e sem IP', async () => {
+  const setor_id = (await api('GET', 'setores')).d[0].id, pc = async nome => (await api('POST', 'maquinas', { setor_id, nome })).d.id;
+  const a = await pc('U1'), b = await pc('U2'), usb = { setor_id, nome: 'USB', usb: 1, ip: '10.0.0.7' };
+  assert.match((await api('POST', 'impressoras', { ...usb, maquinas: [a, b] })).d.erro, /um PC só/);
+  const id = (await api('POST', 'impressoras', { ...usb, maquinas: [a] })).d.id, l = (await api('GET', 'impressoras')).d.find(i => i.id === id);
+  assert.deepEqual([l.usb, l.ip, l.conexao], [1, '', 'USB']);
+  assert.match((await api('PUT', 'maquinas/' + b, { setor_id, nome: 'U2', impressoras: [id] })).d.erro, /já está ligada ao U1/);
+  assert.equal((await api('PUT', 'maquinas/' + a, { setor_id, nome: 'U1', impressoras: [id] })).s, 200);
+  const rede = (await api('POST', 'impressoras', { setor_id, nome: 'R', maquinas: [a, b] })).d.id;
+  assert.match((await api('PUT', 'impressoras/' + rede, { setor_id, nome: 'R', usb: 1 })).d.erro, /um PC só/);
+});
 test('indicadores, anomalias e exportação', async () => {
   const r = await api('GET', 'indicadores?periodo=mes&dia=2026-02-30x'); assert.equal(r.s, 200); assert.equal(r.d.periodo, 'mes'); assert.equal(r.d.aberto, true);
   assert.deepEqual((await api('GET', 'anomalias')).d, []);

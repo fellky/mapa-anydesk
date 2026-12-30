@@ -70,7 +70,7 @@
           <div class="cartao"><span>Hoje</span><b x-text="n(pn?.semana.hoje)"></b><small>páginas impressas</small></div>
           <div class="cartao"><span>Nesta semana</span><b x-text="n(pn?.semana.total)"></b><small x-text="pn ? tituloPer(pn.semana) : ''"></small></div>
           <div class="cartao"><span>Neste mês</span><b x-text="n(pn?.mes.total)"></b><small x-text="pn ? tituloPer(pn.mes) : ''"></small></div>
-          <div class="cartao"><span>Impressoras respondendo</span><b x-text="impressoras.filter(i=>no(i)&&noAr(i.ip)==='on').length+' de '+impressoras.filter(i=>no(i)&&i.ip).length"></b><small x-text="impressoras.filter(i=>no(i)&&!i.ip).length ? impressoras.filter(i=>no(i)&&!i.ip).length+' sem IP cadastrado' : 'verificadas a cada 5 minutos'"></small></div>
+          <div class="cartao"><span>Impressoras respondendo</span><b x-text="impressoras.filter(i=>no(i)&&noAr(i.ip)==='on').length+' de '+impressoras.filter(i=>no(i)&&i.ip).length"></b><small x-text="impressoras.filter(i=>no(i)&&i.usb).length ? 'mais '+impressoras.filter(i=>no(i)&&i.usb).length+' USB, sem monitoramento' : 'verificadas a cada 5 minutos'"></small></div>
         </div>
         <section>
           <h2>Trocar ou resolver <span class="mu" x-text="atencao.length||''"></span></h2>
@@ -96,7 +96,7 @@
           <div class="linhas"><template x-for="g in incompletos" :key="g.k"><div class="falta">
             <button class="abre" :aria-expanded="falta===g.k" @click="falta=falta===g.k?null:g.k"><span x-text="falta===g.k?'▾':'▸'"></span> <span x-text="g.t"></span> <span class="mu" x-text="g.l.length"></span></button>
             <template x-if="falta===g.k"><div class="itens"><template x-for="x in g.l" :key="x.id">
-              <div><span x-text="x.nome"></span> <span class="mu peq" x-text="x.setor_nome"></span><button class="lnk" @click="g.k==='ip' ? editarImpressora(x) : editarMaquina(x)">Editar</button></div></template></div></template>
+              <div><span x-text="x.nome"></span> <span class="mu peq" x-text="x.setor_nome"></span><button class="lnk" @click="['ip','usb'].includes(g.k) ? editarImpressora(x) : editarMaquina(x)">Editar</button></div></template></div></template>
           </div></template></div>
         </section>
       </div>
@@ -206,14 +206,14 @@
             <tr class="grupo"><th colspan="6" scope="rowgroup"><span x-text="sg.setor"></span> <span class="mu" x-text="sg.itens.length"></span></th></tr>
             <template x-for="i in sg.itens" :key="i.id">
               <tr>
-                <td class="nome"><i class="ponto" :class="noAr(i.ip)" :title="noArTxt(i.ip)"></i><span x-text="i.nome"></span><span class="oculto" x-text="noArTxt(i.ip)"></span><div class="mu peq sub" x-text="i.modelo"></div></td>
+                <td class="nome"><i class="ponto" :class="noAr(i.ip)" :title="i.usb ? 'Impressora USB' : noArTxt(i.ip)"></i><span x-text="i.nome"></span><span class="oculto" x-text="i.usb ? 'Impressora USB' : noArTxt(i.ip)"></span><div class="mu peq sub" x-text="i.modelo"></div></td>
                 <td><template x-if="info(i.ip)"><div class="niveis" :class="{velho:!rede[i.ip].ok}" :title="'Leitura de '+hora(rede[i.ip].infoEm)">
                   <template x-for="s in info(i.ip).suprimentos" :key="s.nome"><div class="nivel"><span x-text="s.nome"></span><span class="barra" x-show="s.pct!=null"><i :class="faixa(s.pct)" :style="'width:'+s.pct+'%'"></i></span><b x-text="s.pct!=null ? s.pct+'%' : s.ok ? 'Tem' : '—'"></b></div></template>
                   <div class="nivel" x-show="info(i.ip).papel"><span>Papel</span><b class="largo" x-text="info(i.ip).papel==='vazio' ? 'Sem papel' : 'Tem papel'"></b></div>
                   <div class="avs" x-show="avisos(i.ip).length"><template x-for="a in avisos(i.ip)" :key="a.texto"><span class="av" :class="a.nivel" x-text="a.texto"></span></template></div>
-                </div></template><span class="mu peq" x-show="!info(i.ip)" x-text="!i.ip ? '—' : !rede[i.ip] ? 'Verificando…' : rede[i.ip].ok ? 'Não informa níveis' : 'Sem resposta'"></span></td>
+                </div></template><span class="mu peq" x-show="!info(i.ip)" x-text="i.usb ? 'USB, sem monitoramento' : !i.ip ? '—' : !rede[i.ip] ? 'Verificando…' : rede[i.ip].ok ? 'Não informa níveis' : 'Sem resposta'"></span></td>
                 <td><div x-text="i.referencia || '—'" :class="{mu:!i.referencia}"></div><div class="mu peq" x-show="i.obs" x-text="i.obs"></div></td>
-                <td class="mu peq junto"><span class="ipv" x-text="i.ip || '—'"></span><template x-if="pagina(i.ip)"><a class="btn mini" :href="pagina(i.ip)" target="_blank" rel="noopener noreferrer" title="Abre a página da própria impressora: toner, papel e erros">Abrir página</a></template></td>
+                <td class="mu peq junto"><span class="ipv" x-text="i.usb ? 'USB' : i.ip || '—'"></span><template x-if="pagina(i.ip)"><a class="btn mini" :href="pagina(i.ip)" target="_blank" rel="noopener noreferrer" title="Abre a página da própria impressora: toner, papel e erros">Abrir página</a></template></td>
                 <td class="mu peq" x-text="pcsDa(i.id).map(m=>m.nome+' ('+m.setor_nome+')').join(', ') || 'Nenhum PC ligado'"></td>
                 <td class="fim"><button class="lnk" @click="editarImpressora(i)">Editar</button><button class="lnk del" @click="excluirImpressora(i)">Excluir</button></td>
               </tr>
@@ -228,7 +228,7 @@
       <div class="mapa">
         <div class="mapa-area">
           <canvas x-ref="tela" class="grafo" role="img" aria-label="Mapa das ligações entre setores, PCs e impressoras. Os mesmos dados estão nas abas Máquinas e Impressoras."></canvas>
-          <div class="legenda"><span><i class="s"></i>Setor</span><span><i class="p"></i>PC</span><span><i class="q"></i>Impressora</span><span><i class="ponto on"></i>Impressora respondendo</span><span><i class="ponto aviso"></i>Com aviso</span><span><i class="ponto off"></i>Sem resposta</span></div>
+          <div class="legenda"><span><i class="s"></i>Setor</span><span><i class="p"></i>PC</span><span><i class="q"></i>Impressora</span><span><i class="tr"></i>Fica no setor</span><span><i class="fl"></i>PC imprime nela</span><span><i class="ponto on"></i>Impressora respondendo</span><span><i class="ponto aviso"></i>Com aviso</span><span><i class="ponto off"></i>Sem resposta</span></div>
           <div class="vazio vazio-mapa" x-show="setores.length && !maquinas.length && !impressoras.length">Cadastre máquinas para ver o mapa.</div>
         </div>
         <div class="painel" x-show="det">
@@ -299,12 +299,14 @@
         <div><label>Setor</label><select x-model.number="im.setor_id"><template x-for="s in setores" :key="s.id"><option :value="s.id" x-text="s.nome"></option></template></select></div>
         <div><label>Nome</label><input x-model="im.nome" placeholder="Ex.: Impressora 1"></div>
         <div><label>Modelo</label><input x-model="im.modelo"></div>
-        <div><label>IP</label><input x-model="im.ip" placeholder="192.168.0.50"></div>
+        <div><label>Conexão</label><select x-model.number="im.usb" @change="if(im.usb) im.maquinas=im.maquinas.slice(0,1)"><option value="0">Rede (tem IP)</option><option value="1">USB (ligada em um PC)</option></select></div>
+        <div class="full" x-show="!im.usb"><label>IP</label><input x-model="im.ip" placeholder="192.168.0.50"></div>
+        <p class="full mu peq" style="margin:0" x-show="im.usb">Impressora USB não tem toner nem páginas monitorados, porque não está na rede.</p>
         <div class="full"><label>Referência</label><input x-model="im.referencia" placeholder="Ex.: em cima do balcão"></div>
-        <div class="full"><label>PCs que usam esta impressora <span x-text="'(' + im.maquinas.length + ' marcados)'"></span></label>
+        <div class="full"><label><span x-text="im.usb ? 'PC onde está ligada' : 'PCs que usam esta impressora (' + im.maquinas.length + ' marcados)'"></span></label>
           <input class="filtro" x-show="maquinas.length > 6" x-model="filtroLig" placeholder="Filtrar por nome ou setor">
           <div class="marcar" x-show="maquinas.length">
-            <template x-for="o in opcoes('maquinas', im.setor_id)" :key="o.id"><label><input type="checkbox" :checked="im.maquinas.includes(o.id)" @change="marcar(im.maquinas, o.id)"><span x-text="o.nome"></span><span class="mu peq" x-text="o.setor_nome"></span></label></template>
+            <template x-for="o in opcoes('maquinas', im.setor_id)" :key="o.id"><label><input type="checkbox" :checked="im.maquinas.includes(o.id)" @change="marcarPc(o.id)"><span x-text="o.nome"></span><span class="mu peq" x-text="o.setor_nome"></span></label></template>
           </div>
           <div class="mu peq" x-show="!maquinas.length">Nenhum PC cadastrado.</div></div>
         <div class="full"><label>Observações</label><textarea rows="3" x-model="im.obs" placeholder="Anotações livres sobre esta impressora"></textarea></div>

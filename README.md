@@ -37,6 +37,7 @@ O sistema usa HTTP: mantenha-o só na rede interna e não reutilize a senha dele
 - **Erros:** veja `data\servidor.log`.
 - **Esqueci a senha:** pare o servidor (passo 1 de **Atualizar**), apague as linhas `user`, `salt` e `hash` de `data\config.json` e execute o instalador. O novo código fica em `data\codigo-primeiro-acesso.txt`.
 - **Impressora "Não informa níveis":** ative o SNMP na página dela, com a comunidade `public` (somente leitura). Alguns modelos não informam tudo.
+- **Impressora USB:** escolha "USB" no cadastro dela. Ela fica ligada a um PC só e não é monitorada, porque não está na rede.
 - **Impressora "sem resposta":** ela não respondeu a duas tentativas de ping. Pode estar desligada, sem rede ou com o ping bloqueado. Cada impressora é verificada a cada 5 minutos, e metade delas a cada 2,5.
 
 ## Desenvolvimento
