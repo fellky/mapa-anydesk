@@ -245,7 +245,7 @@
   </main>
 
   <!-- Modal: máquina -->
-  <div class="fundo" x-show="mq" @keydown.escape.window="mq=null" @click.self="mq=null">
+  <div class="fundo" x-show="mq">
     <div class="modal">
       <h2 x-text="mq?.id ? 'Editar máquina' : 'Nova máquina'"></h2>
       <template x-if="mq">
@@ -270,7 +270,7 @@
   </div>
 
   <!-- Modal: impressora -->
-  <div class="fundo" x-show="im" @keydown.escape.window="im=null" @click.self="im=null">
+  <div class="fundo" x-show="im">
     <div class="modal">
       <h2 x-text="im?.id ? 'Editar impressora' : 'Nova impressora'"></h2>
       <template x-if="im">
@@ -295,7 +295,7 @@
   </div>
 
   <!-- Modal: setor -->
-  <div class="fundo" x-show="st" @keydown.escape.window="st=null" @click.self="st=null">
+  <div class="fundo" x-show="st">
     <div class="modal" style="max-width:380px">
       <h2 x-text="st?.id ? 'Renomear setor' : 'Novo setor'"></h2>
       <label>Nome do setor</label>
@@ -309,7 +309,7 @@
   </div>
 
   <!-- Modal: backup -->
-  <div class="fundo" x-show="bk" @keydown.escape.window="bk=null" @click.self="bk=null">
+  <div class="fundo" x-show="bk">
     <div class="modal" style="max-width:480px" x-show="bk">
       <h2>Backup do banco</h2>
       <p class="mu" style="margin-top:0">Uma cópia diária é feita automaticamente e as <span x-text="bk?.manter"></span> mais recentes são mantidas.</p>
@@ -332,7 +332,7 @@
   </div>
 
   <!-- Modal: senha -->
-  <div class="fundo" x-show="pw" @keydown.escape.window="pw=null" @click.self="pw=null">
+  <div class="fundo" x-show="pw">
     <div class="modal" style="max-width:380px">
       <h2>Trocar senha</h2>
       <template x-if="pw"><form id="fsenha" class="pilha" @submit.prevent="trocarSenha()">
