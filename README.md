@@ -1,4 +1,4 @@
-# Mapa AnyDesk
+# Mapa Helpdesk
 
 Cadastro interno de máquinas, impressoras e IDs do AnyDesk. Usa Node.js e SQLite, com um único usuário.
 

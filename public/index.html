@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Mapa AnyDesk</title>
+<title>Mapa Helpdesk</title>
 <link rel="stylesheet" href="/style.css">
 </head>
 <body x-data="app()" x-init="iniciar()" x-cloak>
@@ -11,7 +11,7 @@
 <!-- Login / primeira configuração -->
 <template x-if="pronto && !autenticado">
   <div class="login">
-    <h1>Mapa AnyDesk</h1>
+    <h1>Mapa Helpdesk</h1>
     <p x-text="configurado ? 'Entre para consultar as máquinas.' : 'Primeiro acesso: defina o usuário e a senha que você e a outra pessoa vão usar.'"></p>
     <div class="campo"><label>Usuário</label><input x-model="lg.usuario" autofocus @keydown.enter="entrar()"></div>
     <div class="campo"><label>Senha</label><input type="password" x-model="lg.senha" @keydown.enter="entrar()"></div>
@@ -25,7 +25,7 @@
 <template x-if="autenticado">
 <div class="app">
   <aside>
-    <h1>Mapa AnyDesk</h1>
+    <h1>Mapa Helpdesk</h1>
     <button class="item" :class="{on:!setorSel}" @click="setorSel=null">Todos os setores <span x-text="maquinas.length"></span></button>
     <div class="sep"></div>
     <template x-for="s in setores" :key="s.id">
@@ -53,6 +53,19 @@
     <!-- Painel principal -->
     <template x-if="aba==='painel'">
       <div class="pn">
+        <div class="rapido">
+          <label for="qa">Acesso rápido ao AnyDesk</label>
+          <input id="qa" type="search" autocomplete="off" x-model="qa" placeholder="Digite o PC, setor ou ID. Ex.: uti pc2">
+          <p class="mu peq" x-show="!qa.trim()" x-text="rapidos.length ? 'Últimos acessados neste navegador' : 'Os PCs que você abrir ou copiar aparecem aqui.'"></p>
+          <p class="mu peq" x-show="qa.trim() && !rapidos.length">Nenhum PC encontrado.</p>
+          <div class="linhas" x-show="rapidos.length"><template x-for="m in rapidos.slice(0,8)" :key="m.id">
+            <div class="linha"><div class="quem"><b x-text="m.nome"></b><span class="mu peq" x-text="m.setor_nome+(m.referencia?' · '+m.referencia:'')"></span></div>
+              <span class="num" :class="{mu:!m.anydesk_id}" x-text="m.anydesk_id ? fmt(m.anydesk_id) : 'Sem ID cadastrado'"></span>
+              <div class="bts"><template x-if="m.anydesk_id"><a class="btn abrir mini" :href="'anydesk:'+m.anydesk_id" @click="lembrar(m.anydesk_id)">Abrir</a></template>
+                <button class="mini" x-show="m.anydesk_id" @click="copiar(m.anydesk_id)">Copiar</button><button class="mini" x-show="!m.anydesk_id" @click="editarMaquina(m)">Editar</button></div></div>
+          </template></div>
+          <p class="mu peq" x-show="rapidos.length>8" x-text="'Mais '+(rapidos.length-8)+' PCs. Digite mais para filtrar.'"></p>
+        </div>
         <div class="cartoes">
           <div class="cartao"><span>Hoje</span><b x-text="n(pn?.semana.hoje)"></b><small>páginas impressas</small></div>
           <div class="cartao"><span>Nesta semana</span><b x-text="n(pn?.semana.total)"></b><small x-text="pn ? tituloPer(pn.semana) : ''"></small></div>
@@ -77,6 +90,14 @@
             <template x-for="a in anomVis" :key="a.id"><div class="linha"><div class="quem"><b x-text="a.impressora_nome"></b><span class="mu peq" x-text="a.setor_nome+' · '+hora(a.em)"></span></div>
               <div x-text="a.texto"></div><button class="mini" @click="visto(a)" title="Tira este aviso do painel">Já vi</button></div></template>
           </div>
+        </section>
+        <section x-show="incompletos.length">
+          <h2>Cadastros incompletos</h2>
+          <div class="linhas"><template x-for="g in incompletos" :key="g.k"><div class="falta">
+            <button class="abre" :aria-expanded="falta===g.k" @click="falta=falta===g.k?null:g.k"><span x-text="falta===g.k?'▾':'▸'"></span> <span x-text="g.t"></span> <span class="mu" x-text="g.l.length"></span></button>
+            <template x-if="falta===g.k"><div class="itens"><template x-for="x in g.l" :key="x.id">
+              <div><span x-text="x.nome"></span> <span class="mu peq" x-text="x.setor_nome"></span><button class="lnk" @click="g.k==='ip' ? editarImpressora(x) : editarMaquina(x)">Editar</button></div></template></div></template>
+          </div></template></div>
         </section>
       </div>
     </template>
@@ -158,7 +179,7 @@
               <tr>
                 <td class="nome"><span x-text="m.nome"></span></td>
                 <td><div class="id"><span class="num" x-text="fmt(m.anydesk_id) || '—'" :class="{mu:!m.anydesk_id}"></span>
-                  <template x-if="m.anydesk_id"><span class="bts"><a class="btn abrir" :href="'anydesk:'+m.anydesk_id" title="Conectar pelo AnyDesk">Abrir</a><button @click="copiar(m.anydesk_id)">Copiar</button></span></template></div></td>
+                  <template x-if="m.anydesk_id"><span class="bts"><a class="btn abrir" :href="'anydesk:'+m.anydesk_id" @click="lembrar(m.anydesk_id)" title="Conectar pelo AnyDesk">Abrir</a><button @click="copiar(m.anydesk_id)">Copiar</button></span></template></div></td>
                 <td><div x-text="m.referencia || '—'" :class="{mu:!m.referencia}"></div><div class="mu peq" x-show="m.obs" x-text="m.obs"></div></td>
                 <td class="mu peq" x-text="m.impressora_nome || '—'"></td>
                 <td class="mu peq" x-text="m.hostname || '—'"></td>
@@ -228,7 +249,7 @@
                 </div></template></div></template>
               <template x-if="det.anydesk">
                 <div class="cp"><div class="k">ID do AnyDesk</div>
-                  <div class="id"><span class="num" x-text="fmt(det.anydesk)"></span><a class="btn abrir" :href="'anydesk:'+det.anydesk">Abrir</a><button @click="copiar(det.anydesk)">Copiar</button></div>
+                  <div class="id"><span class="num" x-text="fmt(det.anydesk)"></span><a class="btn abrir" :href="'anydesk:'+det.anydesk" @click="lembrar(det.anydesk)">Abrir</a><button @click="copiar(det.anydesk)">Copiar</button></div>
                 </div>
               </template>
               <template x-for="c in det.campos" :key="c.k"><div class="cp"><div class="k" x-text="c.k"></div><div class="val" x-text="c.v"></div></div></template>

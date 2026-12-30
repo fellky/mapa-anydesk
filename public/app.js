@@ -5,9 +5,11 @@ const CAMPOS={
   maquinas:['setor_nome','nome','referencia','anydesk_id','hostname','obs','impressora_nome'],
   impressoras:['setor_nome','nome','modelo','ip','referencia','obs']
 };
+// últimos PCs acessados: só os números do cadastro, guardados neste navegador
+function lerRecentes(){try{const l=JSON.parse(localStorage.getItem('recentes'));return Array.isArray(l)?l:[]}catch{return[]}}
 function app(){return{
   pronto:false,configurado:false,autenticado:false,lg:{usuario:'',senha:'',codigo:''},erroLogin:'',
-  setores:[],maquinas:[],impressoras:[],aba:'painel',pn:null,anom:[],ind:null,per:'semana',ordInd:{k:'paginas',d:-1},abertoSet:null,noSel:null,im:null,erroIm:'',setorSel:null,busca:'',soOff:false,filtroLig:'',
+  setores:[],maquinas:[],impressoras:[],aba:'painel',qa:'',recentes:lerRecentes(),falta:null,pn:null,anom:[],ind:null,per:'semana',ordInd:{k:'paginas',d:-1},abertoSet:null,noSel:null,im:null,erroIm:'',setorSel:null,busca:'',soOff:false,filtroLig:'',
   mq:null,erroMq:'',st:null,stNome:'',erroSt:'',bk:null,bkDir:'',bkSel:'',erroBk:'',pw:null,erroPw:'',msg:'',
   rede:{},ord:{maquinas:{k:'nome',d:1},impressoras:{k:'nome',d:1}},
 
@@ -39,10 +41,13 @@ function app(){return{
   achou(tipo,x){
     // "sem resposta" vale só para impressoras; na lista de PCs o filtro não interfere
     if(this.soOff&&this.aba!=='maquinas'&&(tipo==='maquinas'||this.noAr(x.ip)!=='off'))return false;
-    const q=norm(this.busca).trim();if(!q)return true;
+    return this.casa(tipo,x,this.busca);
+  },
+  casa(tipo,x,texto,campos=CAMPOS[tipo]){
+    const q=norm(texto).trim();if(!q)return true;
     const id=q.replace(/[\s-]/g,'');
     if(/^\d{3,}$/.test(id)&&x.anydesk_id?.includes(id))return true;
-    const t=norm(CAMPOS[tipo].map(k=>x[k]).join(' '));return q.split(/\s+/).every(p=>t.includes(p));
+    const t=norm(campos.map(k=>x[k]).join(' '));return q.split(/\s+/).every(p=>t.includes(p));
   },
   agrupar(tipo){
     const {k,d}=this.ord[tipo],out=[];
@@ -84,6 +89,22 @@ function app(){return{
       if(av.length)out.push({i,av:av.sort((a,b)=>(b.nivel==='grave')-(a.nivel==='grave')),peso:av.some(a=>a.nivel==='grave')?0:av.some(a=>a.nivel==='atencao')?1:2});
     }
     return out.sort((a,b)=>a.peso-b.peso||comparar(a.i.setor_nome,b.i.setor_nome)||comparar(a.i.nome,b.i.nome));
+  },
+  // acesso rápido: procura em todos os setores; sem texto, mostra os últimos acessados
+  get rapidos(){
+    if(!this.qa.trim())return this.recentes.map(id=>this.maquinas.find(m=>m.id===id)).filter(m=>m?.anydesk_id).slice(0,5);
+    return this.maquinas.filter(m=>this.casa('maquinas',m,this.qa,['setor_nome','nome','referencia','hostname','anydesk_id'])).sort((a,b)=>!a.anydesk_id-!b.anydesk_id||comparar(a.setor_nome,b.setor_nome)||comparar(a.nome,b.nome));
+  },
+  lembrar(anydesk){
+    const m=this.maquinas.find(m=>m.anydesk_id===anydesk);if(!m)return;
+    this.recentes=[m.id,...this.recentes.filter(i=>i!==m.id)].slice(0,10);
+    try{localStorage.setItem('recentes',JSON.stringify(this.recentes))}catch{}
+  },
+  get incompletos(){
+    const ord=l=>l.filter(x=>this.no(x)).sort((a,b)=>comparar(a.setor_nome,b.setor_nome)||comparar(a.nome,b.nome));
+    return[{k:'id',t:'PCs sem ID do AnyDesk',l:ord(this.maquinas.filter(m=>!m.anydesk_id))},
+      {k:'imp',t:'PCs sem impressora ligada',l:ord(this.maquinas.filter(m=>!m.impressoras.length))},
+      {k:'ip',t:'Impressoras sem IP, que não são monitoradas',l:ord(this.impressoras.filter(i=>!i.ip))}].filter(g=>g.l.length);
   },
   get anomVis(){return this.anom.filter(a=>this.no(a))},
   get setoresFora(){return(this.pn?.semana.setores||[]).filter(s=>s.fora&&(!this.setorSel||s.id===this.setorSel))},
@@ -195,6 +216,7 @@ function app(){return{
   },
   fmt(id){return String(id||'').replace(/(\d{3})(?=\d)/g,'$1 ')},
   async copiar(id){
+    this.lembrar(id);
     try{await navigator.clipboard.writeText(id)}
     catch{const t=document.createElement('textarea');t.value=id;document.body.appendChild(t);t.select();document.execCommand('copy');t.remove()}
     this.aviso('ID copiado')
